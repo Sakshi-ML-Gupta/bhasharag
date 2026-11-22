@@ -2,35 +2,61 @@
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
 from sentence_transformers import SentenceTransformer
-import uuid
+import asyncio
+import hashlib
+import pickle
 import re
-import numpy as np
-from typing import List, Dict, Any
+import uuid
+from functools import lru_cache
 from pathlib import Path
+from typing import List, Dict, Any, Optional
+import os 
 
 _QDRANT_DIR = Path(__file__).parent.parent / "qdrant_local_db"
+_BM25_CACHE = _QDRANT_DIR.parent / "bm25_cache.pkl"
 
 
 class VectorStoreManager:
-    QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+    EMBED_MODEL = os.getenv("EMBED_MODEL", "intfloat/multilingual-e5-small")
+    EMBED_DIM = int(os.getenv("EMBED_DIM", "384"))
+    MAX_WORDS = 260
+    OVERLAP_WORDS = 50
+    QUERY_PREFIX = os.getenv("EMBED_QUERY_PREFIX", "query: ")
+    DOC_PREFIX = os.getenv("EMBED_DOC_PREFIX", "passage: ")
 
-    # Fallback for pages where the heading is rendered as an image
-    # and the OCR (Chandra/PyMuPDF) completely drops the text.
-    KNOWN_PAGE_SECTIONS = {
-        4: "3.3 Non-Objectives",
-        6: "4.6 Comparison Table",
-        16: "7.3 Login Lifecycle",
-        34: "13.5 Optimistic Updates",
-        40: "16. Limitations",
-        41: "17. Future Scope",
-    }
-
+    # Strict heading: number at line start, title is the whole rest of the line.
+    # No plain integers (page numbers / list items). No matching inside sentences.
+    HEADING_RE = re.compile(
+        r"^(?P<num>"
+        r"\d+\.\d+(?:\.\d+){0,2}"          # 6.8, 10.10, 1.2.3
+        r"|T\d+"                            # T4
+        r"|[A-Z]\.\d+"                      # A.1
+        r"|Chapter\s+[0-9IVXLC]+"           # Chapter 3
+        r"|Part\s+[0-9IVXLC]+"              # Part II
+        r"|Appendix\s+[A-Z0-9]"             # Appendix A
+        r")\.?"
+        r"[ \t]+"
+        r"(?P<title>[A-Z][^\n]{2,80})"
+        r"[ \t]*$",
+        re.MULTILINE,
+    )
     def __init__(self):
         self.client = QdrantClient(path=str(_QDRANT_DIR))
-        self.model = SentenceTransformer("BAAI/bge-small-en-v1.5")
+        self.model = SentenceTransformer(self.EMBED_MODEL)
         self.collection_name = "intellidocs_chunks"
         self._ensure_collection()
+        self._query_embed_cache = {}
 
+        # BM25 state
+        self._bm25 = None
+        self._bm25_ids: List[str] = []
+        self._bm25_payloads: List[Dict[str, Any]] = []
+        self._chunk_by_index: Dict[tuple, Dict[str, Any]] = {}
+
+        # Inverted anchor index: anchor -> set(point_id)
+        self._anchor_index: Dict[str, set] = {}
+
+    # ---------- collection ----------
     def _ensure_collection(self):
         try:
             self.client.get_collection(collection_name=self.collection_name)
@@ -38,260 +64,285 @@ class VectorStoreManager:
             self.client.create_collection(
                 collection_name=self.collection_name,
                 vectors_config=models.VectorParams(
-                    size=384,
+                    size=self.EMBED_DIM,
                     distance=models.Distance.COSINE,
                 ),
             )
 
-    # ---------------- Embedding ----------------
+    # ---------- embeddings ----------
+    async def _embed_batch(self, texts: List[str], is_query: bool = False) -> List[List[float]]:
+        prefix = self.QUERY_PREFIX if is_query else self.DOC_PREFIX
+        prefixed = [prefix + t for t in texts]
+        def _encode():
+            embs = self.model.encode(
+                prefixed, batch_size=32,
+                convert_to_numpy=True, normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            return embs.tolist()
+        return await asyncio.to_thread(_encode)
 
-    async def _embed_document(self, text: str) -> List[float]:
-        emb = self.model.encode(
-            text, convert_to_numpy=True, normalize_embeddings=True
-        )
-        return emb.tolist()
 
     async def _embed_query(self, text: str) -> List[float]:
-        emb = self.model.encode(
-            self.QUERY_PREFIX + text,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-        )
-        return emb.tolist()
+        key = hashlib.sha256(text.encode()).hexdigest()
 
-    # ---------------- Chunking ----------------
+        cached = self._query_embed_cache.get(key)
+        if cached is not None:
+            return cached
 
+        result = await self._embed_batch([text], is_query=True)
+        self._query_embed_cache[key] = result[0]
+
+        return result[0]
+
+    # ---------- chunking ----------
     @staticmethod
     def _split_sentences(text: str) -> List[str]:
-        text = re.sub(r"\s+", " ", text).strip()
-        return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+        text = re.sub(r"[ \t]+", " ", text).strip()
+        return [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n{2,}", text) if s.strip()]
 
-    @staticmethod
-    def _is_list_item(sentence: str) -> bool:
-        s = sentence.strip()
-        if not s:
-            return False
-        return bool(
-            re.match(r"^\d+[.)]\s+\S", s)
-            or re.match(r"^[a-z][.)]\s+\S", s)
-            or re.match(r"^[-*•]\s+\S", s)
-            or re.match(r"^\d+[.)]$", s)
-            or re.match(r"^[a-z][.)]$", s)
+    def _semantic_chunk(self, text: str) -> List[str]:
+        # Keep tagged atomic blocks intact
+        block_re = re.compile(
+            r"(\[TABLE\].*?\[/TABLE\]|\[IMAGE_OCR_TEXT\].*?\[/IMAGE_OCR_TEXT\]|```.*?```)",
+            re.DOTALL,
         )
+        segments = block_re.split(text)
+        chunks: List[str] = []
 
-    def _chunk_text_normal(
-        self,
-        text: str,
-        similarity_threshold: float = 0.55,
-        max_words: int = 350,
-        min_words: int = 20,
-    ) -> List[str]:
-        sentences = self._split_sentences(text)
-        if not sentences:
-            return []
-        if len(sentences) == 1:
-            return [text] if len(text.split()) >= min_words else []
-
-        embs = self.model.encode(
-            sentences,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-            batch_size=32,
-            show_progress_bar=False,
-        )
-        sims = [float(np.dot(embs[i], embs[i + 1])) for i in range(len(embs) - 1)]
-
-        chunks, current, current_words = [], [sentences[0]], len(sentences[0].split())
-        for i, sim in enumerate(sims):
-            next_sent = sentences[i + 1]
-            next_words = len(next_sent.split())
-
-            in_or_entering_list = self._is_list_item(next_sent)
-
-            should_break = (
-                sim < similarity_threshold
-                or (current_words + next_words > max_words)
-            ) and not in_or_entering_list
-
-            if should_break and current_words >= min_words:
-                chunks.append(" ".join(current))
-                current = [next_sent]
-                current_words = next_words
-            else:
-                current.append(next_sent)
-                current_words += next_words
-
-        if current:
-            ct = " ".join(current)
-            if len(ct.split()) >= min(min_words, 15):
-                chunks.append(ct)
-        return chunks
-
-    def _semantic_chunk(
-        self,
-        text: str,
-        similarity_threshold: float = 0.55,
-        max_words: int = 350,
-        min_words: int = 20,
-    ) -> List[str]:
-        if "[TABLE" in text:
-            chunks, parts = [], re.split(r"(\[TABLE \d+ — Page \d+\])", text)
-            buffer = ""
-            for part in parts:
-                buffer += part
-                if len(buffer.split()) > max_words:
-                    chunks.append(buffer.strip())
-                    buffer = ""
-            if buffer.strip():
-                chunks.append(buffer.strip())
-            return [c for c in chunks if len(c.split()) >= min_words]
-
-        # Strip the page number artifact at the start (e.g., "40 \n \n1. In-memory...")
-        text = re.sub(r"^\d+\s*\n*\s*", "", text)
-
-        # Split on sub-sections (6.1) and 2-digit sections (16.)
-        section_breaks = re.split(
-            r"(?=(?:^|\n)\s*(?:\d+\.\d+|\d{2})\.\s+[A-Z])",
-            text
-        )
-
-        if len(section_breaks) > 1:
-            all_chunks = []
-            for section in section_breaks:
-                if not section.strip():
+        def _split_lines(seg: str, limit_words: int) -> List[str]:
+            out, buf, wc = [], [], 0
+            for ln in seg.splitlines():
+                if not ln.strip():
                     continue
-                all_chunks.extend(self._chunk_text_normal(
-                    section, similarity_threshold, max_words, min_words
-                ))
-        else:
-            all_chunks = self._chunk_text_normal(
-                text, similarity_threshold, max_words, min_words
-            )
-
-        # Coalesce chunks under 80 words to make them bigger for better embedding
-        if len(all_chunks) > 1:
-            coalesced = []
-            buffer = ""
-            for c in all_chunks:
-                if not buffer:
-                    buffer = c
-                elif len(buffer.split()) < 80:
-                    buffer += " " + c
+                lw = len(ln.split())
+                if wc + lw > limit_words and buf:
+                    out.append("\n".join(buf))
+                    buf, wc = [ln], lw
                 else:
-                    coalesced.append(buffer)
-                    buffer = c
-            if buffer:
-                coalesced.append(buffer)
-            all_chunks = coalesced
+                    buf.append(ln)
+                    wc += lw
+            if buf:
+                out.append("\n".join(buf))
+            return out
 
-        return [c for c in all_chunks if len(c.split()) >= min_words]
+        for seg in segments:
+            seg = seg.strip()
+            if not seg:
+                continue
 
-    # ---------------- Indexing ----------------
+            if seg.startswith(("[IMAGE_OCR_TEXT]", "```")):
+                if len(seg.split()) <= 750:
+                    chunks.append(seg)
+                else:
+                    chunks.extend(_split_lines(seg, 600))
+                continue
 
-    async def index_document(
-        self, doc_id: str, parsed_pages: List[Dict[str, Any]]
-    ):
-        points = []
-        heading_re = re.compile(
-            r"(?:^|\n)\s*(\d+\.\d+|\d{2})\.\s+([A-Z][A-Za-z\-]{2,}(?:\s+[A-Z][A-Za-z\-]*){0,4})"
-        )
-        chunk_index = 0
-        chunk_ids_by_section: Dict[str, List[str]] = {}
+            if seg.startswith("[TABLE]"):
+                if len(seg.split()) <= 450:
+                    chunks.append(seg)
+                else:
+                    chunks.extend(_split_lines(seg, 350))
+                continue
+
+            # Generic code heuristic: punctuation density or keyword hits
+            code_signals = len(re.findall(
+                r"[{};()=><]|\b(?:def|class|function|const|let|var|return|import|from|async|await|if|for|while|try|catch|public|private|static)\b",
+                seg,
+            ))
+            word_count = len(seg.split())
+            if word_count > 0 and code_signals / max(1, word_count) > 0.15 and word_count <= 500:
+                chunks.append(seg)
+                continue
+
+            sentences = self._split_sentences(seg)
+            current, cw = [], 0
+            for sent in sentences:
+                words = len(sent.split())
+                if cw + words > self.MAX_WORDS and current:
+                    chunks.append(" ".join(current))
+                    overlap, ow = [], 0
+                    for prev in reversed(current):
+                        pw = len(prev.split())
+                        if ow + pw <= self.OVERLAP_WORDS:
+                            overlap.insert(0, prev)
+                            ow += pw
+                        else:
+                            break
+                    current, cw = overlap + [sent], ow + words
+                else:
+                    current.append(sent)
+                    cw += words
+            if current:
+                chunks.append(" ".join(current))
+
+        return [c for c in chunks if len(c.split()) >= 4]
+        bridged = []
+        for i, ch in enumerate(chunks):
+            if i > 0 and self.HEADING_RE.search(ch[:120]):  # new heading detected
+                prev_last = self._split_sentences(chunks[i - 1])[-1] if chunks[i - 1] else ""
+                if prev_last and len(prev_last.split()) <= 30:
+                    ch = f"… {prev_last}\n\n{ch}"
+            bridged.append(ch)
+        return bridged
+
+    def _detect_heading_safe(self, chunk: str) -> Optional[str]:
+        """Detect a heading at the top of a chunk, ignoring OCR/tables/code regions."""
+        if not chunk:
+            return None
+        masked = re.sub(r"\[TABLE\].*?\[/TABLE\]", "", chunk, flags=re.DOTALL)
+        masked = re.sub(r"\[IMAGE_OCR_TEXT\].*?\[/IMAGE_OCR_TEXT\]", "", masked, flags=re.DOTALL)
+        masked = re.sub(r"```.*?```", "", masked, flags=re.DOTALL)
+        matches = list(self.HEADING_RE.finditer(masked))
+        if not matches:
+            return None
+        m = matches[-1]
+        num = re.sub(r"\s+", " ", m.group("num")).strip()
+        title = re.sub(r"\s+", " ", m.group("title")).strip()
+        return f"{num} {title}"
+
+    # ---------- indexing ----------
+    async def index_document(self, doc_id: str, parsed_pages: List[Dict[str, Any]]):
+        chunk_records: List[Dict[str, Any]] = []
         current_heading = ""
 
         for page in parsed_pages:
             raw = page.get("text_content", "")
-            if not raw:
+            if not raw or raw == "[Empty]":
                 continue
             page_num = page["page_number"]
             is_scanned = page.get("is_scanned", False)
-            
-            page_fallback = self.KNOWN_PAGE_SECTIONS.get(page_num)
 
             for chunk in self._semantic_chunk(raw):
-                matches = list(heading_re.finditer(chunk))
-                if matches:
-                    m = matches[-1]
-                    current_heading = f"{m.group(1)} {m.group(2).strip()}"
-                elif page_fallback:
-                    current_heading = page_fallback
+                # Only update heading when it is a real standalone heading line
+                detected = self._detect_heading_safe(chunk)
+                if detected:
+                    current_heading = detected
 
-                vector = await self._embed_document(chunk)
-                chunk_index += 1
-                point_id = str(uuid.uuid4())
-
-                points.append(models.PointStruct(
-                    id=point_id,
-                    vector=vector,
-                    payload={
-                        "doc_id": doc_id,
-                        "page_number": page_num,
-                        "text_content": chunk,
-                        "is_scanned": is_scanned,
-                        "section": current_heading,
-                        "chunk_index": chunk_index,
-                    },
-                ))
-
+                # Compact header — deterministic, no LLM
+                header = ""
                 if current_heading:
-                    for key in (current_heading, current_heading.split()[0]):
-                        chunk_ids_by_section.setdefault(key, []).append(point_id)
+                    parts = current_heading.split(" ", 1)
+                    section_id = parts[0].rstrip(".")
+                    if len(parts) == 2 and len(parts[1]) <= 40:
+                        header = f"[§{section_id} | {parts[1]}]"
+                    elif section_id:
+                        header = f"[§{section_id}]"
+                header = f"[p.{page_num}] {header}".strip()
 
-        if points:
-            self.client.upsert(collection_name=self.collection_name, points=points)
-            print(f"[index] upserted {len(points)} chunks for doc {doc_id}")
-            self._section_map = chunk_ids_by_section
-            print(f"[index] section map built: {len(self._section_map)} section keys")
-            if hasattr(self, "_bm25"):
-                self._bm25 = None
-                self._bm25_ids = []
-                self._bm25_payloads = []
-                print("[index] BM25 cache invalidated")
+                chunk_records.append({
+                    "doc_id": doc_id,
+                    "page_number": page_num,
+                    "text_content": chunk,
+                    "text_with_header": f"{header}\n{chunk}",
+                    "header": header,
+                    "is_scanned": is_scanned,
+                    "section": current_heading,
+                })
 
-    # ---------------- Search ----------------
+        if not chunk_records:
+            return
 
-    def _expand_query(self, query: str) -> str:
-        SYNONYM_MAP = {
-            "marathi": ["maharashtra"], "bengali": ["west bengal"],
-            "tamil": ["tamil nadu"], "gujarati": ["gujarat"],
-            "kannada": ["karnataka"], "telugu": ["telangana", "andhra"],
-            "malayalam": ["kerala"], "punjabi": ["punjab"],
-            "assamese": ["assam"], "odia": ["odisha"], "nepali": ["nepal"],
-            "kashmiri": ["kashmir"],
-            "dropdown": ["language dropdown", "language selection", "language list"],
-        }
-        q_lower = query.lower()
-        extra = []
-        for term, synonyms in SYNONYM_MAP.items():
-            if term in q_lower:
-                for syn in synonyms:
-                    if syn.lower() not in q_lower:
-                        extra.append(syn)
-        if extra:
-            expanded = query + " " + " ".join(extra)
-            print(f"[expand] {query!r} → {expanded!r}")
-            return expanded
-        return query
+        # Defensive embed: never fail the whole upload on one bad chunk
+        embed_texts = [
+            (r.get("text_with_header") or r.get("text_content") or "").strip() or "[Empty]"
+            for r in chunk_records
+        ]
 
+        try:
+            vectors = await self._embed_batch(embed_texts)
+        except Exception:
+            self._bm25 = None
+            self._bm25_ids, self._bm25_payloads = [], []
+            self._chunk_by_index = {}
+            self._anchor_index = {}
+            try:
+                if _BM25_CACHE.exists():
+                    _BM25_CACHE.unlink()
+            except Exception:
+                pass
+            raise
+
+        points = []
+        for idx, (rec, vec) in enumerate(zip(chunk_records, vectors)):
+            pid = str(uuid.uuid4())
+            payload = {**rec, "chunk_index": idx + 1}
+            points.append(models.PointStruct(id=pid, vector=vec, payload=payload))
+
+            # Maintain neighbor map immediately (used for +1 expansion in search)
+            self._chunk_by_index[(doc_id, idx + 1)] = {"id": pid, "payload": payload}
+
+            # Anchor index from body + section
+            anchor_src = f"{rec['section']}\n{rec['text_content']}"
+            for anch in self._extract_exact_anchors(anchor_src):
+                self._anchor_index.setdefault(anch, set()).add(pid)
+
+            # Extra: numeric N.M anchors appearing anywhere in the body
+            for num in re.findall(r"\b(\d+\.\d+(?:\.\d+)?)\b", rec["text_content"]):
+                self._anchor_index.setdefault(num, set()).add(pid)
+
+        for i in range(0, len(points), 64):
+            self.client.upsert(collection_name=self.collection_name, points=points[i : i + 64])
+
+        # Invalidate BM25 so next query rebuilds with new data
+        self._bm25 = None
+        self._bm25_ids, self._bm25_payloads = [], []
+        try:
+            if _BM25_CACHE.exists():
+                _BM25_CACHE.unlink()
+        except Exception:
+            pass
+
+    # ---------- BM25 (persisted) ----------
     async def _build_bm25_index(self):
         try:
             from rank_bm25 import BM25Okapi
         except ImportError:
-            print("[bm25] rank_bm25 not installed — falling back to dense-only")
             self._bm25 = None
             return
 
+        # Try disk cache first
+        try:
+            if _BM25_CACHE.exists():
+                with _BM25_CACHE.open("rb") as f:
+                    data = pickle.load(f)
+                self._bm25 = BM25Okapi(data["tokenized"])
+                self._bm25_ids = data["ids"]
+                self._bm25_payloads = data["payloads"]
+                self._chunk_by_index = data["chunk_by_index"]
+                self._anchor_index = data["anchor_index"]
+                return
+        except Exception as e:
+            print(f"[bm25] cache load failed: {e}")
+
         all_docs, all_ids, all_payloads = [], [], []
+        self._chunk_by_index = {}
+        self._anchor_index = {}
         offset = None
+
         while True:
-            points, offset = self.client.scroll(
-                collection_name=self.collection_name, limit=256,
-                offset=offset, with_payload=True, with_vectors=False,
+            pts, offset = self.client.scroll(
+                collection_name=self.collection_name,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
             )
-            for p in points:
+            for p in pts:
+                payload = p.payload
                 all_ids.append(p.id)
-                all_payloads.append(p.payload)
-                all_docs.append(p.payload["text_content"])
+                all_payloads.append(payload)
+                all_docs.append(payload["text_content"])
+
+                key = (payload.get("doc_id", ""), payload.get("chunk_index", -1))
+                self._chunk_by_index[key] = {"id": p.id, "payload": payload}
+
+                anchor_src = f"{payload.get('section', '')}\n{payload.get('text_content', '')}"
+                for anch in self._extract_exact_anchors(anchor_src):
+                    self._anchor_index.setdefault(anch, set()).add(p.id)
+                for num in re.findall(r"\b(\d+\.\d+(?:\.\d+)?)\b", payload.get("text_content", "")):
+                    self._anchor_index.setdefault(num, set()).add(p.id)
+
             if offset is None:
                 break
 
@@ -299,217 +350,302 @@ class VectorStoreManager:
             self._bm25 = None
             return
 
-        tokenized = [re.findall(r"\w+", doc.lower()) for doc in all_docs]
+        tokenized = [re.findall(r"\w+", d.lower()) for d in all_docs]
         self._bm25 = BM25Okapi(tokenized)
         self._bm25_ids = all_ids
         self._bm25_payloads = all_payloads
-        print(f"[bm25] built index over {len(all_docs)} chunks")
 
+        try:
+            with _BM25_CACHE.open("wb") as f:
+                pickle.dump({
+                    "tokenized": tokenized,
+                    "ids": all_ids,
+                    "payloads": all_payloads,
+                    "chunk_by_index": self._chunk_by_index,
+                    "anchor_index": self._anchor_index,
+                }, f)
+        except Exception as e:
+            print(f"[bm25] cache save failed: {e}")
+
+    # ---------- anchors (generalized) ----------
+    @staticmethod
+    @staticmethod
+    def _extract_exact_anchors(query: str) -> List[str]:
+        anchors: List[str] = []
+
+        # §N / Section N / Sec N. / Table N / Fig N / QN / Chapter N / Part N / Appendix N
+        for m in re.finditer(
+            r"(?:(?:section|sec|§|table|fig|figure|q|chapter|part|appendix)\s*\.?\s*"
+            r"([0-9]+(?:\.[0-9]+){0,3}|[IVXLC]+|[A-Z]))"
+            r"|\b(\d+\.\d+(?:\.\d+)?)\b",
+            query,
+            re.IGNORECASE,
+        ):
+            val = m.group(1) or m.group(2)
+            if val:
+                v = val.lower().strip().rstrip(".")
+                if v:
+                    anchors.append(v)
+
+        # Technical identifiers: routes, snake_case, camelCase, ALL-CAPS, long words
+        stopwords = {
+            "what", "where", "which", "when", "how", "does", "explain", "describe",
+            "list", "section", "page", "document", "report", "file", "about",
+            "the", "and", "for", "with", "from", "into", "that", "this", "are", "is",
+            "code", "snippet", "steps", "show", "give", "example", "exact", "text",
+            "now", "answer", "same", "changes", "why", "using", "rule", "based",
+            "please", "could", "would", "tell", "let",
+        }
+        for m in re.finditer(r"(/[a-zA-Z0-9_/\-]+|[a-zA-Z_][a-zA-Z0-9_]{2,})", query):
+            tok = m.group(1)
+            tl = tok.lower()
+            if tl in stopwords:
+                continue
+            is_technical = (
+                tok.startswith("/")
+                or "_" in tok
+                or any(c.isupper() for c in tok[1:])
+                or tok.isupper()
+            )
+            if is_technical or len(tl) >= 4:
+                anchors.append(tl)
+
+        return list(dict.fromkeys(anchors))
+
+    def _payload_matches_doc(self, payload: Dict[str, Any], doc_id: Optional[str]) -> bool:
+        """Return True if the payload belongs to the requested doc (or no doc filter)."""
+        return (not doc_id) or (payload.get("doc_id") == doc_id)
+
+    # ---------- hybrid search ----------
     async def hybrid_search(
-        self, query: str, limit: int = 10
+        self, query: str, limit: int = 8, doc_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:
-        query = self._expand_query(query)
-
-        section_match = re.search(
-            r"(?:section\s+)?(\d+(?:\.\d+)?)", query, re.IGNORECASE
-        )
-        target_section = section_match.group(1) if section_match else None
-
-        section_whitelist = None
-        if target_section and hasattr(self, "_section_map") and self._section_map:
-            ids_for_section = set()
-            for key, ids in self._section_map.items():
-                if key == target_section or key.startswith(target_section + " "):
-                    ids_for_section.update(ids)
-            
-            if not ids_for_section and "." in target_section:
-                parent = target_section.rsplit(".", 1)[0]
-                print(f"[retrieval] section {target_section} not found — trying parent {parent}")
-                for key, ids in self._section_map.items():
-                    if key == parent or key.startswith(parent + " "):
-                        ids_for_section.update(ids)
-            
-            if ids_for_section:
-                section_whitelist = ids_for_section
-                print(f"[retrieval] section-scoped: {target_section} → {len(section_whitelist)} candidate chunks")
-
-        q_vec = await self._embed_query(query)
-        dense = self.client.search(
-            collection_name=self.collection_name,
-            query_vector=q_vec,
-            limit=limit * 3,
-        )
-        if not dense:
-            return []
-
-        if section_whitelist is not None:
-            dense = [h for h in dense if h.id in section_whitelist]
-            seen_dense, unique_dense = set(), []
-            for h in dense:
-                fp = h.payload["text_content"][:300]
-                if fp in seen_dense:
-                    continue
-                seen_dense.add(fp)
-                unique_dense.append(h)
-            dense = unique_dense
-
-            if not dense:
-                forced, _ = self.client.scroll(
-                    collection_name=self.collection_name,
-                    scroll_filter=models.Filter(
-                        must=[models.FieldCondition(
-                            key="section", match=models.MatchText(text=target_section)
-                        )]
-                    ),
-                    limit=limit, with_payload=True, with_vectors=False,
-                )
-                seen, final = set(), []
-                for p in forced:
-                    fp = p.payload["text_content"][:300]
-                    if fp in seen: continue
-                    seen.add(fp)
-                    final.append({
-                        "text": p.payload["text_content"],
-                        "page": p.payload["page_number"],
-                        "score": 2.0,
-                        "section": p.payload.get("section", ""),
-                    })
-                return final[:limit]
-
-        if not hasattr(self, "_bm25"):
+        if self._bm25 is None or not self._bm25_payloads:
             await self._build_bm25_index()
 
+        # Defensive: empty index → return empty list (never None)
+        try:
+            total = self.client.count(collection_name=self.collection_name).count
+            if total == 0:
+                return []
+        except Exception:
+            pass
+
+        q_vec = await self._embed_query(query)
+
+        qfilter = models.Filter(
+            must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))]
+        ) if doc_id else None
+
+        dense = self.client.query_points(
+            collection_name=self.collection_name,
+            query=q_vec,
+            limit=max(limit * 4, 25),
+            query_filter=qfilter,
+        ).points
+
         q_terms = re.findall(r"\w+", query.lower())
-        q_terms_set = set(q_terms)
+        q_set = set(q_terms)
+        exact_anchors = self._extract_exact_anchors(query)
+        section_refs = [a for a in exact_anchors if re.match(r"^\d+(?:\.\d+)*$", a)]
 
-        bm25_hits = {}
-        if getattr(self, "_bm25", None) is not None and self._bm25_ids:
-            bm25_scores = self._bm25.get_scores(q_terms)
-            top_bm25_idx = sorted(
-                range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True
-            )[:20]
-            for i in top_bm25_idx:
-                if bm25_scores[i] <= 0: continue
-                if section_whitelist is not None and self._bm25_ids[i] not in section_whitelist:
-                    continue
-                bm25_hits[self._bm25_ids[i]] = {
-                    "score": float(bm25_scores[i]),
-                    "payload": self._bm25_payloads[i],
-                }
+        rrf_k = 60
+        candidates: Dict[str, Dict[str, Any]] = {}
 
-        candidates = {}
-        for h in dense:
+        # ---- Dense RRF ----
+        for rank, h in enumerate(dense):
+            payload = h.payload
+            if not self._payload_matches_doc(payload, doc_id):
+                continue
             candidates[h.id] = {
-                "id": h.id, "payload": h.payload,
-                "dense_score": float(h.score), "bm25_score": 0.0,
+                "payload": payload,
+                "score": 1.0 / (rrf_k + rank + 1) + 0.35 * float(h.score),
             }
-        for pid, info in bm25_hits.items():
-            if pid in candidates:
-                candidates[pid]["bm25_score"] = info["score"]
-            else:
-                candidates[pid] = {
-                    "id": pid, "payload": info["payload"],
-                    "dense_score": 0.0, "bm25_score": info["score"],
-                }
 
-        negation_markers = {"not", "no", "never", "without", "isn't", "aren't", "doesn't", "don't"}
-        query_is_yes_no = any(w in q_terms_set for w in ["does", "do", "is", "are", "can", "will", "would", "should"])
+        # ---- BM25 fusion ----
+        if self._bm25 is not None and self._bm25_ids:
+            bm25_scores = self._bm25.get_scores(q_terms)
+            top_idx = sorted(
+                range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True
+            )[:30]
+            for rank, idx in enumerate(top_idx):
+                if bm25_scores[idx] <= 0:
+                    continue
+                payload = self._bm25_payloads[idx]
+                if not self._payload_matches_doc(payload, doc_id):
+                    continue
+                pid = self._bm25_ids[idx]
+                add = 1.0 / (rrf_k + rank + 1)
+                if pid in candidates:
+                    candidates[pid]["score"] += add
+                else:
+                    candidates[pid] = {"payload": payload, "score": add}
 
-        exact_terms = set()
-        for t in q_terms_set:
-            if len(t) >= 3: exact_terms.add(t)
-        words = re.findall(r"\w+", query.lower())
-        for n in (2, 3):
-            for i in range(len(words) - n + 1):
-                exact_terms.add(" ".join(words[i:i + n]))
+        # ---- Anchor boost ----
+        if exact_anchors:
+            hit_ids: set[str] = set()
+            for anch in exact_anchors:
+                hit_ids |= self._anchor_index.get(anch, set())
 
-        scored = []
+            for pid in hit_ids:
+                payload = None
+                for i, p_id in enumerate(self._bm25_ids):
+                    if p_id == pid:
+                        payload = self._bm25_payloads[i]
+                        break
+                if payload is None:
+                    continue
+                if not self._payload_matches_doc(payload, doc_id):
+                    continue
+
+                text_l = payload.get("text_content", "").lower()
+                sec_l = payload.get("section", "").lower()
+                combined = f"{sec_l}\n{text_l}"
+
+                hits = 0
+                for anch in exact_anchors:
+                    if re.search(rf"(?<![\d.]){re.escape(anch)}(?![\d.])", combined):
+                        hits += 3 if anch in section_refs else 1
+                if hits == 0:
+                    continue
+                boost = 0.25 * hits
+                if pid in candidates:
+                    candidates[pid]["score"] += boost
+                else:
+                    candidates[pid] = {"payload": payload, "score": boost}
+
+                nkey = (payload.get("doc_id", ""), payload.get("chunk_index", -1) + 1)
+                neighbor = self._chunk_by_index.get(nkey)
+                if neighbor and self._payload_matches_doc(neighbor["payload"], doc_id):
+                    npid = neighbor["id"]
+                    if npid in candidates:
+                        candidates[npid]["score"] += boost * 0.6
+                    else:
+                        candidates[npid] = {
+                            "payload": neighbor["payload"],
+                            "score": boost * 0.6,
+                        }
+
+        # ---- FORCE-INCLUDE anchor chunks ----
+        forced_ids = set()
+        if section_refs:
+            for sec in section_refs:
+                for pid in self._anchor_index.get(sec, set()):
+                    forced_ids.add(pid)
+                    if pid not in candidates:
+                        payload = None
+                        for i, p_id in enumerate(self._bm25_ids):
+                            if p_id == pid:
+                                payload = self._bm25_payloads[i]
+                                break
+                        if payload and self._payload_matches_doc(payload, doc_id):
+                            candidates[pid] = {"payload": payload, "score": 100.0}
+                    else:
+                        candidates[pid]["score"] = 100.0 # Boost to top
+        # ---- Score & overlap ----
+        scored: List[Dict[str, Any]] = []
         for pid, c in candidates.items():
             text = c["payload"]["text_content"]
             text_terms = set(re.findall(r"\w+", text.lower()))
-            text_lower = text.lower()
-
-            bm25_norm = min(c["bm25_score"] / 5.0, 1.0)
-            dense_norm = c["dense_score"]
-            keyword_overlap = len(q_terms_set & text_terms) / max(1, len(q_terms_set))
-
-            combined = 0.50 * dense_norm + 0.30 * bm25_norm + 0.20 * keyword_overlap
-
-            section = c["payload"].get("section", "")
-            if target_section and section.startswith(target_section):
-                combined += 0.30
-
-            if query_is_yes_no and (text_terms & negation_markers):
-                if text_terms & {"not", "no", "never", "limitation", "non-objective", "future", "planned"}:
-                    combined += 0.15
-
-            exact_hits = 0
-            for term in exact_terms:
-                if term and term in text_lower: exact_hits += 1
-            if exact_hits > 0: combined += min(0.05 * exact_hits, 0.25)
-
+            overlap = len(q_set & text_terms) / max(1, len(q_set))
             scored.append({
-                "text": text, "page": c["payload"]["page_number"],
-                "score": combined, "section": section,
+                "text": text,
+                "page": c["payload"]["page_number"],
+                "score": c["score"] + 0.15 * overlap,
+                "section": c["payload"].get("section", ""),
             })
 
         scored.sort(key=lambda x: x["score"], reverse=True)
 
-        seen, deduped = set(), []
+        # ---- Dedupe ----
+        seen: set[str] = set()
+        deduped: List[Dict[str, Any]] = []
         for s in scored:
-            key = s["text"][:300]
-            if key in seen: continue
+            key = re.sub(r"\s+", " ", s["text"]).strip().lower()
+            if key in seen:
+                continue
             seen.add(key)
             deduped.append(s)
-            if len(deduped) >= limit: break
 
-        if "dropdown" in query.lower() or "language" in query.lower():
-            p39 = [s for s in scored if s["page"] == 39]
-            if p39 and not any(s["page"] == 39 for s in deduped[:3]):
-                deduped.insert(0, p39[0])
-                deduped = deduped[:limit]
+        # ---- Guarantee one chunk per referenced section ----
+        if section_refs:
+            guaranteed: List[Dict[str, Any]] = []
+            gkeys: set[str] = set()
+            for sec in section_refs:
+                sec_re = re.compile(rf"(?:^|\b|§){re.escape(sec)}(?:\b|\.)")
+                for s in deduped:
+                    if sec_re.search(s.get("section", "")) or sec_re.search(s["text"]):
+                        k = re.sub(r"\s+", " ", s["text"]).strip().lower()
+                        if k not in gkeys:
+                            guaranteed.append(s)
+                            gkeys.add(k)
+                        break
+            if guaranteed:
+                remainder = [
+                    s for s in deduped
+                    if re.sub(r"\s+", " ", s["text"]).strip().lower() not in gkeys
+                ]
+                deduped = guaranteed + remainder
 
-        requested_sections = re.findall(r"\b\d+\.\d+\b", query)
-        for sec in set(requested_sections):
-            if not any(s["section"].startswith(sec) for s in deduped):
-                forced, _ = self.client.scroll(
-                    collection_name=self.collection_name,
-                    scroll_filter=models.Filter(
-                        must=[models.FieldCondition(key="section", match=models.MatchText(text=sec))]
-                    ),
-                    limit=2, with_payload=True,
-                )
-                for p in forced:
-                    deduped.insert(0, {
-                        "text": p.payload["text_content"], "page": p.payload["page_number"],
-                        "score": 1.5, "section": p.payload.get("section", ""),
-                    })
+        # ---- Section diversity ----
+        top_k = deduped[:limit]
+        top_sections = {s.get("section", "") for s in top_k if s.get("section")}
+        if len(top_sections) == 1 and len(deduped) > limit:
+            sole_section = next(iter(top_sections))
+            diversified: List[Dict[str, Any]] = []
+            diversified_keys: set[str] = set()
 
-        if "table" in query.lower() or "4.6" in query.lower():
-            if not any(s["page"] == 6 for s in deduped):
-                forced, _ = self.client.scroll(
-                    collection_name=self.collection_name,
-                    scroll_filter=models.Filter(
-                        must=[models.FieldCondition(key="page_number", match=models.MatchValue(value=6))]
-                    ),
-                    limit=2, with_payload=True,
-                )
-                for p in forced:
-                    deduped.insert(0, {
-                        "text": p.payload["text_content"], "page": 6,
-                        "score": 1.5, "section": p.payload.get("section", ""),
-                    })
+            for s in top_k:
+                if len(diversified) >= 2:
+                    break
+                k = re.sub(r"\s+", " ", s["text"]).strip().lower()
+                diversified.append(s)
+                diversified_keys.add(k)
 
-        # Force page 40 up for limitation queries
-        if "limitation" in query.lower() or "section 16" in query.lower():
-            p40 = [s for s in scored if s["page"] == 40]
-            if p40 and not any(s["page"] == 40 for s in deduped[:3]):
-                deduped.insert(0, p40[0])
-                deduped = deduped[:limit]
+            added_sections = {sole_section}
+            for s in deduped:
+                sec = s.get("section", "")
+                if sec and sec not in added_sections:
+                    k = re.sub(r"\s+", " ", s["text"]).strip().lower()
+                    if k in diversified_keys:
+                        continue
+                    diversified.append(s)
+                    diversified_keys.add(k)
+                    added_sections.add(sec)
+                if len(diversified) >= limit:
+                    break
 
-        deduped = deduped[:limit]
+            for s in deduped:
+                if len(diversified) >= limit:
+                    break
+                k = re.sub(r"\s+", " ", s["text"]).strip().lower()
+                if k in diversified_keys:
+                    continue
+                diversified.append(s)
+                diversified_keys.add(k)
 
-        for s in deduped:
-            print(f"[retrieval] page={s['page']} score={s['score']:.3f} section={s['section'][:40]!r}")
+            top_k = diversified[:limit]
+        # Ensure forced anchors are ALWAYS in the top results, even if deduped or capped
+        if section_refs:
+            final_result = []
+            seen_final = set()
+            # First, add the forced anchor chunks
+            for pid in forced_ids:
+                for s in deduped:
+                    # We can't match by pid directly in deduped, so match by text
+                    if s["page"] in [c["payload"]["page_number"] for c in candidates.values() if c["payload"].get("page_number") == s["page"]]:
+                         pass 
+            # (Simplified approach below)
+            
+            # Actually, the easiest way is to just override the top_k with guaranteed chunks
+            guaranteed_final = []
+            for s in deduped:
+                if any(re.search(rf"(?:^|\b|§){re.escape(sec)}(?:\b|\.)", s.get("section","") + " " + s["text"]) for sec in section_refs):
+                    guaranteed_final.append(s)
+            
+            if guaranteed_final:
+                # Put the guaranteed chunks first, then fill with the rest
+                top_k = guaranteed_final + [x for x in top_k if x not in guaranteed_final]
+                top_k = top_k[:limit]
 
-        return deduped
+        return top_k

@@ -1,3 +1,17 @@
+# Python virtual environments
+intellidocs/
+venv/
+.venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Environment variables
+.env
+.env.*
+!.env.example
 # ---------- Python ----------
 __pycache__/
 *.py[cod]
@@ -21,11 +35,13 @@ wheels/
 MANIFEST
 
 # ---------- Virtual environments ----------
+# ---------- Virtual environments ----------
 venv/
 env/
 ENV/
 .venv/
 inteliidocs/
+intellidocs/
 .venv-datalab/
 
 # ---------- Environment / secrets ----------
@@ -98,5 +114,5 @@ logs/
 *.bak
 *.tmp
 ~$*
-# IndicLID is cloned separately — see README
+# IndicLID is cloned separately ï¿½ see README
 IndicLID/

@@ -213,9 +213,15 @@ export default function IntelliDocsDashboard() {
                  <div key={i} style={{ background: '#1e293b', border: '1px solid #334155', padding: '10px', borderRadius: '6px' }}>
                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', marginBottom: '5px', color: '#64748b' }}>
                      <span>Page {src.page}</span>
-                     <span>Score: {(src.score * 100).toFixed(1)}%</span>
+                     <span>
+  Score: {Number.isFinite(src.score)
+    ? src.score.toFixed(4)
+    : 'N/A'}
+                     </span>
                    </div>
-                   <p style={{ margin: 0, fontSize: '11px', color: '#94a3b8', fontStyle: 'italic' }}>"{src.text.substring(0, 100)}..."</p>
+                   <p style={{ margin: 0, fontSize: '11px', color: '#94a3b8', fontStyle: 'italic' }}>
+  "{(typeof src.text === 'string' ? src.text : src.text_content || src.content || 'Source text unavailable').substring(0, 100)}..."
+</p>
                  </div>
                ))}
              </div>

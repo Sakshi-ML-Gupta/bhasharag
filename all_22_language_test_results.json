@@ -1,0 +1,50 @@
+[
+    {
+        "language": "Sanskrit",
+        "expected": "sa",
+        "detected": "sa",
+        "status": "PASS",
+        "http": 200,
+        "answer": "संदर्भात् एतद् न किञ्चिद् पृच्छ्यते।"
+    },
+    {
+        "language": "Santali",
+        "expected": "sat",
+        "detected": "HTTP_ERROR",
+        "status": "ERROR",
+        "http": 502,
+        "answer": "{\"detail\":\"Answer generation failed: Groq response reached the output token limit. The incomplete response was not returned.\"}"
+    },
+    {
+        "language": "Sindhi",
+        "expected": "sd",
+        "detected": "sd",
+        "status": "PASS",
+        "http": 200,
+        "answer": "توهان جي مادري ٻولي ۽ ثقافت تي فخر ڪرڻ بلڪل سٺو آهي. سنڌيءَ جي ادبي، موسيقي، ۽ روايتن جو وڏو خزانو آهي، جنهن کي محفوظ رکڻ ۽ وڌائڻ اسان سڀني جي ذميواري آهي."
+    },
+    {
+        "language": "Tamil",
+        "expected": "ta",
+        "detected": "ta",
+        "status": "PASS",
+        "http": 200,
+        "answer": "உங்கள் கருத்தை பகிர்ந்ததற்கு நன்றி."
+    },
+    {
+        "language": "Telugu",
+        "expected": "te",
+        "detected": "te",
+        "status": "PASS",
+        "http": 200,
+        "answer": "తెలుగు మా మాతృభాష. మా భాష మరియు సంస్కృతి గురించి మాకు గర్వంగా ఉంది."
+    },
+    {
+        "language": "Urdu",
+        "expected": "ur",
+        "detected": "ur",
+        "status": "PASS",
+        "http": 200,
+        "answer": "معذرت، فراہم کردہ دستاویز میں اردو زبان یا ثقافت پر فخر کے بارے میں کوئی معلومات نہیں ملی۔"
+    }
+]

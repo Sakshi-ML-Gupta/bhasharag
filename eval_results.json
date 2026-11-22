@@ -1,0 +1,117 @@
+[
+  {
+    "query": "§6.8 username denormalized onto posts and stories, what problem if user changes username, does §10.10 update_profile fix it, what orphan data does §13.2 delete_user leave",
+    "lang": "te",
+    "retrieved_pages": [
+      13,
+      30,
+      34,
+      11,
+      35
+    ],
+    "retrieved_sections": [
+      "6.5 Table: stories",
+      "10.11 Debug Dump",
+      "13.1 Single-Collection Operations",
+      "6.5 Table: stories",
+      "14.1 Manual API Tests"
+    ],
+    "top_score": 100.069,
+    "answer_chars": 697,
+    "citations": [],
+    "t_retrieval_s": 0.151,
+    "t_gen_s": 100.575
+  },
+  {
+    "query": "§9.2 requests library vs provider-agnostic claim, explain contradiction",
+    "lang": "ks",
+    "retrieved_pages": [
+      24,
+      6,
+      41,
+      6,
+      25
+    ],
+    "retrieved_sections": [
+      "9.2 Backend Stack",
+      "4.7 Drawbacks of the Existing Landscape",
+      "15.4 Sample Translation Run",
+      "4.4 Hardcoded Translation Dictionaries in Demo Projects",
+      "9.5 Rationale for Each Choice"
+    ],
+    "top_score": 100.045,
+    "answer_chars": 19,
+    "citations": [],
+    "t_retrieval_s": 0.106,
+    "t_gen_s": 19.519
+  },
+  {
+    "query": "Kashmiri language mention in report, where is it, except dropdown lists",
+    "lang": "ks",
+    "retrieved_pages": [
+      18,
+      8,
+      39,
+      2,
+      1
+    ],
+    "retrieved_sections": [
+      "7.5 Request Lifecycle — Like Toggle",
+      "5.4 Advantages of the Proposed System",
+      "15.4 Sample Translation Run",
+      "",
+      ""
+    ],
+    "top_score": 0.884,
+    "answer_chars": 38,
+    "citations": [],
+    "t_retrieval_s": 0.079,
+    "t_gen_s": 22.067
+  },
+  {
+    "query": "§10.8 jsonify posts reverse insertion order TinyDB delete recreate, does [::-1] guarantee newest-first, §6.2 integer keys",
+    "lang": "pa",
+    "retrieved_pages": [
+      29,
+      10,
+      30,
+      34,
+      11
+    ],
+    "retrieved_sections": [
+      "10.8 Feed Retrieval with Like Enrichment",
+      "6.3 Table: users",
+      "10.11 Debug Dump",
+      "13.1 Single-Collection Operations",
+      "6.5 Table: stories"
+    ],
+    "top_score": 100.071,
+    "answer_chars": 1085,
+    "citations": [],
+    "t_retrieval_s": 0.124,
+    "t_gen_s": 57.564
+  },
+  {
+    "query": "§10.3 and §10.4 signup vs login difference, which password hashing algorithm",
+    "lang": "kok",
+    "retrieved_pages": [
+      27,
+      27,
+      28,
+      36,
+      35
+    ],
+    "retrieved_sections": [
+      "10.3 Signup Implementation",
+      "10.3 Signup Implementation",
+      "10.6 Follow Toggle",
+      "15.1 Functional Outcomes",
+      "14.1 Manual API Tests"
+    ],
+    "top_score": 100.075,
+    "answer_chars": 38,
+    "citations": [],
+    "t_retrieval_s": 0.092,
+    "t_gen_s": 19.544
+  }
+]

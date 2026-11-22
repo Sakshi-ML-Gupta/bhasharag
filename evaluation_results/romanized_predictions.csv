@@ -1,0 +1,64 @@
+﻿expected_label,predicted_label,correct,confidence,second_label,second_confidence,margin,text
+hin_Latn,mai_Latn,False,0.9972118735313416,pan_Latn,0.0012968138325959444,0.9959150596987456,main hindi bhasha seekh raha hoon
+hin_Latn,hin_Latn,True,0.9491285681724548,urd_Latn,0.03929612785577774,0.9098324403166771,mujhe bharat ke bare mein jankari chahiye
+hin_Latn,mai_Latn,False,0.8726499676704407,pan_Latn,0.12132974714040756,0.7513202205300331,aaj mausam bahut achha hai
+mar_Latn,mar_Latn,True,0.9979420304298401,mai_Latn,0.0017693600384518504,0.9961726703913882,mala marathi bhasha shikaychi aahe
+mar_Latn,mar_Latn,True,0.9514287114143372,mai_Latn,0.034307923167943954,0.9171207882463932,tumhi kase aahat
+mar_Latn,mar_Latn,True,0.60674649477005,nep_Latn,0.17773860692977905,0.429007887840271,aaj hava khup chhan aahe
+ben_Latn,ben_Latn,True,0.8595482110977173,ori_Latn,0.03286018595099449,0.8266880251467228,ami bangla bhasha shikhchi
+ben_Latn,mai_Latn,False,0.6858597993850708,snd_Latn,0.25901511311531067,0.42684468626976013,tumi kemon acho
+ben_Latn,ben_Latn,True,0.9852495789527893,asm_Latn,0.004021704196929932,0.9812278747558594,amar desh bangladesh
+guj_Latn,mai_Latn,False,0.492231547832489,guj_Latn,0.2946457266807556,0.1975858211517334,hu gujarati bhasha shikhu chhu
+guj_Latn,mni_Latn,False,0.5036729574203491,kas_Latn,0.3198239803314209,0.18384897708892822,tame kem cho
+guj_Latn,guj_Latn,True,0.49533456563949585,kas_Latn,0.2952134609222412,0.20012110471725464,mane pani joie chhe
+nep_Latn,nep_Latn,True,0.9359282851219177,mai_Latn,0.05435816943645477,0.881570115685463,ma nepali bhasa sikdai chhu
+nep_Latn,nep_Latn,True,0.9886767864227295,mai_Latn,0.008540056645870209,0.9801367297768593,tapai lai kasto chha
+nep_Latn,nep_Latn,True,0.9979274272918701,ori_Latn,0.0008178403950296342,0.9971095868968405,malai pani chahinchha
+urd_Latn,mai_Latn,False,0.888645589351654,urd_Latn,0.05489864945411682,0.8337469398975372,main urdu zaban seekh raha hoon
+urd_Latn,mai_Latn,False,0.8111842274665833,hin_Latn,0.14601677656173706,0.6651674509048462,aap kaise hain
+urd_Latn,pan_Latn,False,0.809653103351593,snd_Latn,0.05920131504535675,0.7504517883062363,mujhe pani chahiye
+tam_Latn,tam_Latn,True,0.9998509883880615,mal_Latn,5.0363814807496965e-05,0.999800624573254,naan tamil mozhi katrukkolgiren
+tam_Latn,tam_Latn,True,0.9998396635055542,tel_Latn,6.600624328712001e-05,0.9997736572622671,neenga eppadi irukkeenga
+tam_Latn,tam_Latn,True,0.9740526676177979,mal_Latn,0.025739992037415504,0.9483126755803823,enakku thanni venum
+tel_Latn,tel_Latn,True,0.5360791087150574,mal_Latn,0.4494889974594116,0.08659011125564575,nenu telugu nerchukuntunnanu
+tel_Latn,tel_Latn,True,0.9037351608276367,kan_Latn,0.06997520476579666,0.8337599560618401,meeru ela unnaru
+tel_Latn,tel_Latn,True,0.9403263330459595,kan_Latn,0.04841601476073265,0.8919103182852268,naaku neeru kavali
+kan_Latn,kan_Latn,True,0.9867703914642334,mal_Latn,0.008763449266552925,0.9780069421976805,nanu kannada kalita iddene
+kan_Latn,kan_Latn,True,0.8353074789047241,tam_Latn,0.07755940407514572,0.7577480748295784,neevu hegiddira
+kan_Latn,kan_Latn,True,0.971971869468689,tam_Latn,0.01232424657791853,0.9596476228907704,nanage neeru beku
+mal_Latn,mal_Latn,True,0.9997939467430115,tam_Latn,8.495836664224043e-05,0.9997089883763692,njan malayalam bhasha padikkunnu
+mal_Latn,snd_Latn,False,0.549090564250946,mal_Latn,0.18221789598464966,0.3668726682662964,ningal sukhamano
+mal_Latn,mal_Latn,True,0.839811384677887,tam_Latn,0.11616788804531097,0.723643496632576,enikku vellam venam
+asm_Latn,asm_Latn,True,0.9997504353523254,brx_Latn,9.689524449640885e-05,0.999653540107829,moi axomiya bhaxa xikhi asu
+asm_Latn,kok_Latn,False,0.8953731656074524,san_Latn,0.06795147061347961,0.8274216949939728,tumi kene asa
+asm_Latn,asm_Latn,True,0.8806570768356323,snd_Latn,0.04245850816369057,0.8381985686719418,mur naam rahul
+kok_Latn,kok_Latn,True,0.9963241815567017,pan_Latn,0.0029359147883951664,0.9933882667683065,hanv konkani bhas shikta
+kok_Latn,kok_Latn,True,0.9848915338516235,san_Latn,0.008861707523465157,0.9760298263281584,tum koso asa
+kok_Latn,kok_Latn,True,0.6161808371543884,pan_Latn,0.12112189084291458,0.49505894631147385,maka udok zai
+mai_Latn,mai_Latn,True,0.9910193085670471,kas_Latn,0.006693575996905565,0.9843257325701416,ham maithili bhasha sikh rahal chhi
+mai_Latn,kas_Latn,False,0.9949079155921936,snd_Latn,0.002262591850012541,0.9926453237421811,ahank kehan chhi
+mai_Latn,mni_Latn,False,0.21940885484218597,mai_Latn,0.17874622344970703,0.04066263139247894,hamra pani chahi
+mni_Latn,mni_Latn,True,0.9998410940170288,other,3.453914905549027e-05,0.9998065548679733,ei meiteilon tamliba
+mni_Latn,mni_Latn,True,0.9573875665664673,tel_Latn,0.01834842748939991,0.9390391390770674,adubu karamna nungshi
+mni_Latn,mni_Latn,True,0.5944400429725647,pan_Latn,0.24932202696800232,0.3451180160045624,eina chak chaoba
+pan_Latn,pan_Latn,True,0.8300788998603821,mai_Latn,0.12352985143661499,0.7065490484237671,main punjabi bhasha sikh reha haan
+pan_Latn,pan_Latn,True,0.9220320582389832,mni_Latn,0.025850078091025352,0.8961819801479578,tusi kiven ho
+pan_Latn,mni_Latn,False,0.3904793858528137,pan_Latn,0.35381877422332764,0.036660611629486084,mainu pani chahida hai
+ori_Latn,ori_Latn,True,0.985877275466919,pan_Latn,0.005865285638719797,0.9800119898281991,mu odia bhasa sikhuchi
+ori_Latn,ori_Latn,True,0.8062160611152649,mai_Latn,0.1054004356265068,0.7008156254887581,tume kemiti acha
+ori_Latn,ben_Latn,False,0.23092064261436462,snd_Latn,0.18572959303855896,0.045191049575805664,mote pani darkar
+san_Latn,san_Latn,True,0.2715398073196411,snd_Latn,0.26253846287727356,0.009001344442367554,aham sanskritam pathami
+san_Latn,san_Latn,True,0.9999027252197266,tel_Latn,1.9655368305393495e-05,0.9998830698514212,bhavan katham asti
+san_Latn,san_Latn,True,0.787060022354126,tel_Latn,0.04900207743048668,0.7380579449236393,aham jalam icchami
+snd_Latn,snd_Latn,True,0.9984923601150513,urd_Latn,0.000639715522993356,0.9978526445920579,maan sindhi boli sikhi rahyo aahiyan
+snd_Latn,snd_Latn,True,0.9843825697898865,mai_Latn,0.01020832173526287,0.9741742480546236,tawhan keda aahyo
+snd_Latn,snd_Latn,True,0.8151751756668091,asm_Latn,0.09906721115112305,0.716107964515686,maan pani chahiyan tho
+kas_Latn,kas_Latn,True,0.8655080795288086,urd_Latn,0.089152030646801,0.7763560488820076,be chus koshur zaban seekhan
+kas_Latn,mai_Latn,False,0.8130524158477783,urd_Latn,0.08168887346982956,0.7313635423779488,tohi chivaar chukh
+kas_Latn,kas_Latn,True,0.8222936987876892,guj_Latn,0.12199171632528305,0.7003019824624062,me chhu pani
+brx_Latn,brx_Latn,True,0.9560302495956421,mni_Latn,0.031819432973861694,0.9242108166217804,ang bodo rao solongasin
+brx_Latn,brx_Latn,True,0.9999666213989258,nep_Latn,9.595307346899062e-06,0.9999570260915789,nwng ma khangdw
+brx_Latn,brx_Latn,True,0.3896849453449249,pan_Latn,0.28677117824554443,0.1029137670993805,angni mung rahul
+eng_Latn,eng_Latn,True,0.9299566745758057,kok_Latn,0.06555604189634323,0.8644006326794624,"Hello, how are you?"
+eng_Latn,eng_Latn,True,0.8023672103881836,kok_Latn,0.17643824219703674,0.6259289681911469,I am learning artificial intelligence.
+eng_Latn,eng_Latn,True,0.9978653788566589,other,0.0016048438847064972,0.9962605349719524,Please explain how a database works.

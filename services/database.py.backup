@@ -1,0 +1,193 @@
+
+from datetime import datetime
+from typing import Optional, List, Dict, Any
+import logging
+
+from motor.motor_asyncio import AsyncIOMotorClient
+
+
+logger = logging.getLogger(__name__)
+
+
+class MongoStore:
+    def __init__(self, uri: str, db_name: str):
+        self.client = AsyncIOMotorClient(uri)
+        self.db = self.client[db_name]
+
+        self.uploads = self.db["uploads"]
+        self.sessions = self.db["chat_sessions"]
+        self.messages = self.db["chat_messages"]
+
+        logger.info("[mongo] MongoDB client initialized for database: %s", db_name)
+
+    async def ensure_indexes(self):
+        """Create indexes used by upload and chat-history queries."""
+        await self.uploads.create_index(
+            "document_id",
+            unique=True,
+        )
+        await self.uploads.create_index(
+            [("uploaded_at", -1)]
+        )
+
+        await self.sessions.create_index(
+            "session_id",
+            unique=True,
+        )
+        await self.sessions.create_index(
+            [("created_at", -1)]
+        )
+
+        await self.messages.create_index(
+            [("session_id", 1), ("created_at", 1)]
+        )
+
+        logger.info("[mongo] Database indexes are ready.")
+
+    # --------------------------------------------------
+    # Uploads
+    # --------------------------------------------------
+
+    async def save_upload(
+        self,
+        document_id: str,
+        filename: str,
+        pages_processed: int,
+        size_bytes: int,
+    ) -> str:
+        doc = {
+            "document_id": document_id,
+            "filename": filename,
+            "pages_processed": pages_processed,
+            "size_bytes": size_bytes,
+            "uploaded_at": datetime.utcnow(),
+        }
+
+        await self.uploads.insert_one(doc)
+        return document_id
+
+    async def list_uploads(self) -> List[Dict[str, Any]]:
+        cursor = self.uploads.find().sort("uploaded_at", -1)
+
+        uploads = []
+        async for doc in cursor:
+            doc["_id"] = str(doc["_id"])
+            uploads.append(doc)
+
+        return uploads
+
+    async def delete_upload(self, document_id: str) -> bool:
+        """Delete one upload record without affecting other documents."""
+        result = await self.uploads.delete_one(
+            {"document_id": document_id}
+        )
+
+        return result.deleted_count > 0
+
+    # --------------------------------------------------
+    # Chat sessions
+    # --------------------------------------------------
+
+    async def create_session(self, session_id: str) -> str:
+        await self.sessions.update_one(
+            {"session_id": session_id},
+            {
+                "$setOnInsert": {
+                    "session_id": session_id,
+                    "created_at": datetime.utcnow(),
+                }
+            },
+            upsert=True,
+        )
+
+        return session_id
+
+    async def list_sessions(self) -> List[Dict[str, Any]]:
+        cursor = self.sessions.find().sort("created_at", -1)
+
+        sessions = []
+        async for doc in cursor:
+            doc["_id"] = str(doc["_id"])
+            sessions.append(doc)
+
+        return sessions
+
+    async def delete_session(self, session_id: str):
+        """Delete a session and all messages belonging to it."""
+        await self.sessions.delete_one(
+            {"session_id": session_id}
+        )
+
+        await self.messages.delete_many(
+            {"session_id": session_id}
+        )
+
+    # --------------------------------------------------
+    # Chat messages
+    # --------------------------------------------------
+
+    async def save_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        citations: Optional[List[int]] = None,
+        sources: Optional[List[Dict[str, Any]]] = None,
+    ):
+        if role not in {"user", "assistant"}:
+            raise ValueError(
+                "role must be either 'user' or 'assistant'"
+            )
+
+        await self.messages.insert_one({
+            "session_id": session_id,
+            "role": role,
+            "content": content,
+            "citations": citations or [],
+            "sources": sources or [],
+            "created_at": datetime.utcnow(),
+        })
+
+    async def get_history(
+        self,
+        session_id: str,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """
+        Return the most recent messages in chronological order.
+
+        MongoDB fetches newest messages first to apply the limit,
+        then the list is reversed for normal chat display order.
+        """
+        limit = max(1, min(int(limit), 500))
+
+        cursor = (
+            self.messages
+            .find({"session_id": session_id})
+            .sort("created_at", -1)
+            .limit(limit)
+        )
+
+        messages = []
+
+        async for doc in cursor:
+            doc["_id"] = str(doc["_id"])
+            messages.append(doc)
+
+        messages.reverse()
+        return messages
+
+    async def clear_history(self, session_id: str) -> int:
+        result = await self.messages.delete_many(
+            {"session_id": session_id}
+        )
+
+        return result.deleted_count
+
+    # --------------------------------------------------
+    # Connection cleanup
+    # --------------------------------------------------
+
+    def close(self):
+        """Close the MongoDB client connection."""
+        self.client.close()
