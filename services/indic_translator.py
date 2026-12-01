@@ -118,10 +118,14 @@ class IndicTranslator:
             "native": [
                 base_dir / "IndicLID" / "models" / "native"
                 / "indiclid-ftn" / "model_baseline_roman.bin",
+                base_dir / "IndicLID" / "models" / "native"
+                / "indiclid-ftn" / "model_baseline_native.bin",
+                base_dir / "IndicLID" / "models" / "model_baseline_native.bin",
             ],
             "roman": [
                 base_dir / "IndicLID" / "models" / "roman"
                 / "indiclid-ftr" / "model_baseline_roman.bin",
+                base_dir / "IndicLID" / "models" / "model_baseline_roman.bin",
             ],
         }
 

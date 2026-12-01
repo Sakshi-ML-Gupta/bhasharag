@@ -12,6 +12,7 @@ import fitz  # PyMuPDF
 import pdfplumber
 from datalab_sdk import AsyncDatalabClient, ConvertOptions
 from dotenv import load_dotenv
+from config import settings
 
 load_dotenv()
 
@@ -31,7 +32,7 @@ class DocumentProcessor:
     @classmethod
     async def _get_client(cls):
         if cls._client is None:
-            api_key = os.getenv("DATALAB_API_KEY")
+            api_key = os.getenv("DATALAB_API_KEY") or getattr(settings, "DATALAB_API_KEY", None)
             if not api_key:
                 raise ValueError(
                     "DATALAB_API_KEY not set. Add it to .env or environment."

@@ -11,16 +11,102 @@ from functools import lru_cache
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 import os 
+from config import settings
 
 _QDRANT_DIR = Path(__file__).parent.parent / "qdrant_local_db"
 _BM25_CACHE = _QDRANT_DIR.parent / "bm25_cache.pkl"
 
 
+INDIC_DIGIT_MAP = str.maketrans({
+    # Devanagari
+    '०': '0', '१': '1', '२': '2', '३': '3', '४': '4', '५': '5', '६': '6', '७': '7', '८': '8', '९': '9',
+    # Bengali / Assamese
+    '০': '0', '১': '1', '২': '2', '৩': '3', '৪': '4', '৫': '5', '৬': '6', '৭': '7', '৮': '8', '৯': '9',
+    # Gurmukhi
+    '੦': '0', '੧': '1', '੨': '2', '੩': '3', '੪': '4', '੫': '5', '੬': '6', '੭': '7', '੮': '8', '੯': '9',
+    # Gujarati
+    '૦': '0', '૧': '1', '૨': '2', '૩': '3', '૪': '4', '૫': '5', '૬': '6', '૭': '7', '૮': '8', '૯': '9',
+    # Odia
+    '୦': '0', '୧': '1', '୨': '2', '୩': '3', '୪': '4', '୫': '5', '୬': '6', '୭': '7', '୮': '8', '୯': '9',
+    # Tamil
+    '௦': '0', '௧': '1', '௨': '2', '௩': '3', '௪': '4', '௫': '5', '௬': '6', '௭': '7', '௮': '8', '௯': '9',
+    # Telugu
+    '౦': '0', '౧': '1', '౨': '2', '౩': '3', '౪': '4', '౫': '5', '౬': '6', '౭': '7', '౮': '8', '౯': '9',
+    # Kannada
+    '೦': '0', '೧': '1', '೨': '2', '೩': '3', '೪': '4', '೫': '5', '೬': '6', '೭': '7', '೮': '8', '೯': '9',
+    # Malayalam
+    '൦': '0', '൧': '1', '൨': '2', '൩': '3', '൪': '4', '൫': '5', '൬': '6', '൭': '7', '൮': '8', '൯': '9',
+    # Urdu/Arabic
+    '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4', '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
+})
+
+
+INDIC_TECHNICAL_EXPANSIONS = {
+    # Password & Hashing (Phonetic cross-script transliteration)
+    "पासवर्ड": ["password"], "पासवर्डा": ["password"], "পাসওয়ার্ড": ["password"], "પાસવર્ડ": ["password"], "ਪਾਸਵਰਡ": ["password"], "ಪಾಸ್‌ವರ್ಡ್": ["password"], "పాస్‌వర్డ్": ["password"], "பாஸ்வேர்ட்": ["password"],
+    "हॅशिंग": ["hashing", "hash"], "हैशिंग": ["hashing", "hash"], "হ্যাশিং": ["hashing", "hash"], "હૅશિંગ": ["hashing", "hash"], "ਹਿਸ਼ਿੰਗ": ["hashing", "hash"],
+    "अल्गोरिदम": ["algorithm"], "अल्गोरिथ्म": ["algorithm"], "অ্যালগরিদম": ["algorithm"], "અલ્ગોરિધમ": ["algorithm"], "ਐਲਗੋਰਿਦਮ": ["algorithm"], "ಅಲ್ಗಾರಿದಮ್": ["algorithm"], "అల్గోరిథం": ["algorithm"],
+    # Server / Process / Restart
+    "सर्वर": ["server"], "સર્વર": ["server"], "সার্ভার": ["server"], "ਸਰਵਰ": ["server"], "సర్వర్": ["server"], "సర్వర్": ["server"], "ಸರ್ವರ್": ["server"],
+    "रीस्टार्ट": ["restart"], "રીસ્ટાર્ટ": ["restart"], "রিস্টার্ট": ["restart"], "ਰੀਸਟਾਰਟ": ["restart"],
+    # Storage / Collections / Database
+    "स्टोरेज": ["storage"], "સ્ટોરેજ": ["storage"], "স্টোরেজ": ["storage"], "ਸਟੋਰੇਜ": ["storage"],
+    "डेटाबेस": ["database"], "ડેટાબેઝ": ["database"], "ডাটাবেস": ["database"],
+    "कैश": ["cache"], "કેશ": ["cache"], "ক্যাশ": ["cache"], "ਕੈਸ਼": ["cache"], "கேச்": ["cache"],
+    # Entities
+    "लाइक्स": ["likes", "like"], "लाईक्स": ["likes", "like"], "લાઇક્સ": ["likes", "like"], "লাইক": ["likes", "like"], "ਲਾਈਕ": ["likes", "like"],
+    "पोस्ट्स": ["posts", "post"], "પોસ્ટ્સ": ["posts", "post"], "পোস্ট": ["posts", "post"], "ਪੋਸਟ": ["posts", "post"],
+    "स्टोरीज": ["stories", "story"], "સ્ટોરીઝ": ["stories", "story"], "স্টোরিজ": ["stories", "story"], "ਸਟੋਰੀਜ਼": ["stories", "story"], "స్టోరీస్": ["stories", "story"],
+    "यूजर्स": ["users", "user"], "वापरकर्त्या": ["users", "user"], "ব্যবহারকারী": ["users", "user"], "વપરાશકર્તા": ["users", "user"],
+    # Actions & Concepts
+    "ऑप्टिमिस्टिक": ["optimistic"], "ઓપ્ટિમિસ્ટિક": ["optimistic"],
+    "रोलबैक": ["rollback"], "રોલબેક": ["rollback"], "রোলব্যাক": ["rollback"], "रोलबॅक": ["rollback"], "రోల్‌బ్యాక్": ["rollback"],
+    "অনুবাদ": ["translation", "translate"], "અનુવાદ": ["translation", "translate"], "अनुवाद": ["translation", "translate"],
+    "लिप्यंतरण": ["transliteration"], "लिप्यन्तरण": ["transliteration"], "অনুলিপি": ["transliteration"],
+    # Frameworks, Persistence, Indexing & Common Technical Loanwords
+    "फ्लास्क": ["flask"], "ફ્લાસ્ક": ["flask"], "ফ্লাস্ক": ["flask"], "فلاسک": ["flask"], "ஃபிளாஸ்க்": ["flask"], "ఫ్లాస్క్": ["flask"], "फ्लॅस्क": ["flask"],
+    "टिनीdb": ["tinydb"], "ટિનીdb": ["tinydb"], "টিনিdb": ["tinydb"],
+    "सेशन": ["session"], "સેશન": ["session"], "সেশন": ["session"], "سیشن": ["session"], "செஷன்": ["session"], "సెషన్": ["session"],
+    "मेमोरी": ["memory", "in-memory"], "મેમરી": ["memory", "in-memory"], "মেমোরি": ["memory", "in-memory"], "మెమరీ": ["memory", "in-memory"],
+    "इंडेक्स": ["index", "indexes"], "इन्डेक्स": ["index", "indexes"], "ઇન્ડેક્સ": ["index", "indexes"], "ইনডেক্স": ["index", "indexes"], "ഇൻഡെക്സ്": ["index", "indexes"], "انڈیکس": ["index", "indexes"],
+    "सीमा": ["limitations", "limitation"], "मर्यादा": ["limitations", "limitation"], "મર્યાદા": ["limitations", "limitation"], "সীমাবদ্ধতা": ["limitations", "limitation"], "வரம்புகள்": ["limitations", "limitation"],
+    "ड्रॉपडाउन": ["dropdown"], "ड्रापडाउन": ["dropdown"], "ડ્રોપડાઉન": ["dropdown"], "ড্রপডাউন": ["dropdown"], "డ్రాప్‌డাউন": ["dropdown"], "ಡ್ರಾಪ್‌ಡೌನ್": ["dropdown"], "ഡ്രോപ്പ്ഡൗൺ": ["dropdown"], "ڈراپ ڈاؤن": ["dropdown"],
+    "रस्म": ["script", "rtl"], "लिपि": ["script"], "लिपी": ["script"], "లిపి": ["script"],
+    "खोवाय": ["lost"], "ખોવાય": ["lost"], "खोया": ["lost"], "हरवते": ["lost"], "नष्ट": ["lost"],
+    "महाराष्ट्र": ["maharashtra"], "মহারাष्ट्र": ["maharashtra"],
+    "तमिलनाडु": ["tamil nadu"], "தமிழ்நாடு": ["tamil nadu"],
+    "पश्चिम बंगाल": ["west bengal"], "পশ্চিমবঙ্গ": ["west bengal"],
+}
+
+
+def _stem(word: str) -> str:
+    """Generic suffix stripping to match inflected word forms without hardcoding."""
+    w = word.lower()
+    for suf in ("ing", "tions", "tion", "ies", "es", "ed", "ment", "s"):
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            return w[:-len(suf)]
+    return w
+
+def normalize_indic_digits(text: str) -> str:
+    return text.translate(INDIC_DIGIT_MAP) if text else ""
+
+
+def expand_indic_technical_terms(text: str) -> List[str]:
+    expanded: List[str] = []
+    if not text:
+        return expanded
+    text_lower = text.lower()
+    for term, english_words in INDIC_TECHNICAL_EXPANSIONS.items():
+        if term in text or term.lower() in text_lower:
+            expanded.extend(english_words)
+    return list(dict.fromkeys(expanded))
+
+
 class VectorStoreManager:
-    EMBED_MODEL = os.getenv("EMBED_MODEL", "intfloat/multilingual-e5-small")
-    EMBED_DIM = int(os.getenv("EMBED_DIM", "384"))
-    MAX_WORDS = 260
-    OVERLAP_WORDS = 50
+    EMBED_MODEL = settings.EMBEDDING_MODEL
+    EMBED_DIM = settings.EMBED_DIM
+    MAX_WORDS = settings.CHUNK_MAX_WORDS
+    OVERLAP_WORDS = settings.CHUNK_OVERLAP_WORDS
     QUERY_PREFIX = os.getenv("EMBED_QUERY_PREFIX", "query: ")
     DOC_PREFIX = os.getenv("EMBED_DOC_PREFIX", "passage: ")
 
@@ -176,11 +262,11 @@ class VectorStoreManager:
             if current:
                 chunks.append(" ".join(current))
 
-        return [c for c in chunks if len(c.split()) >= 4]
+        filtered_chunks = [c for c in chunks if len(c.split()) >= settings.MIN_CHUNK_WORDS]
         bridged = []
-        for i, ch in enumerate(chunks):
+        for i, ch in enumerate(filtered_chunks):
             if i > 0 and self.HEADING_RE.search(ch[:120]):  # new heading detected
-                prev_last = self._split_sentences(chunks[i - 1])[-1] if chunks[i - 1] else ""
+                prev_last = self._split_sentences(filtered_chunks[i - 1])[-1] if filtered_chunks[i - 1] else ""
                 if prev_last and len(prev_last.split()) <= 30:
                     ch = f"… {prev_last}\n\n{ch}"
             bridged.append(ch)
@@ -369,16 +455,23 @@ class VectorStoreManager:
 
     # ---------- anchors (generalized) ----------
     @staticmethod
-    @staticmethod
     def _extract_exact_anchors(query: str) -> List[str]:
         anchors: List[str] = []
+        norm_query = normalize_indic_digits(query or "")
 
-        # §N / Section N / Sec N. / Table N / Fig N / QN / Chapter N / Part N / Appendix N
+        # Multilingual section identifiers (English + 22 Indic variants)
+        section_prefix = (
+            r"(?:section|sec|§|table|fig|figure|q|chapter|part|appendix|"
+            r"अनुभाग|विभाग|खण्ड|भाग|अध्याय|धारा|"
+            r"বিভাগ|অনুচ্ছেদ|অধ্যায়|ਧਾਰਾ|ਭਾਗ|"
+            r"વિભાગ|કલમ|பிரிவு|విభాగం|ವಿಭಾಗ|വിഭാഗം|ଧାରା|ଅଂଶ|سیکشن|حصہ)"
+        )
+
         for m in re.finditer(
-            r"(?:(?:section|sec|§|table|fig|figure|q|chapter|part|appendix)\s*\.?\s*"
+            rf"(?:{section_prefix}\s*\.?\s*"
             r"([0-9]+(?:\.[0-9]+){0,3}|[IVXLC]+|[A-Z]))"
             r"|\b(\d+\.\d+(?:\.\d+)?)\b",
-            query,
+            norm_query,
             re.IGNORECASE,
         ):
             val = m.group(1) or m.group(2)
@@ -387,16 +480,16 @@ class VectorStoreManager:
                 if v:
                     anchors.append(v)
 
-        # Technical identifiers: routes, snake_case, camelCase, ALL-CAPS, long words
+        # Technical identifiers: routes, snake_case, camelCase, ALL-CAPS, technical keywords
         stopwords = {
             "what", "where", "which", "when", "how", "does", "explain", "describe",
             "list", "section", "page", "document", "report", "file", "about",
             "the", "and", "for", "with", "from", "into", "that", "this", "are", "is",
             "code", "snippet", "steps", "show", "give", "example", "exact", "text",
             "now", "answer", "same", "changes", "why", "using", "rule", "based",
-            "please", "could", "would", "tell", "let",
+            "please", "could", "would", "tell", "let", "call", "used", "make",
         }
-        for m in re.finditer(r"(/[a-zA-Z0-9_/\-]+|[a-zA-Z_][a-zA-Z0-9_]{2,})", query):
+        for m in re.finditer(r"(/[a-zA-Z0-9_/\-]+|[a-zA-Z_][a-zA-Z0-9_\-]{1,})", norm_query):
             tok = m.group(1)
             tl = tok.lower()
             if tl in stopwords:
@@ -405,9 +498,10 @@ class VectorStoreManager:
                 tok.startswith("/")
                 or "_" in tok
                 or any(c.isupper() for c in tok[1:])
-                or tok.isupper()
+                or (tok.isupper() and 2 <= len(tok) <= 8)
             )
-            if is_technical or len(tl) >= 4:
+            # Only index true technical/structural identifiers (not ordinary English words)
+            if is_technical:
                 anchors.append(tl)
 
         return list(dict.fromkeys(anchors))
@@ -418,8 +512,10 @@ class VectorStoreManager:
 
     # ---------- hybrid search ----------
     async def hybrid_search(
-        self, query: str, limit: int = 8, doc_id: Optional[str] = None
+        self, query: str, limit: int = 4, doc_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:
+        limit = min(limit, settings.SEARCH_LIMIT_MAX)
+
         if self._bm25 is None or not self._bm25_payloads:
             await self._build_bm25_index()
 
@@ -431,55 +527,104 @@ class VectorStoreManager:
         except Exception:
             pass
 
-        q_vec = await self._embed_query(query)
+        norm_query = normalize_indic_digits(query)
+        q_vec = await self._embed_query(norm_query)
 
         qfilter = models.Filter(
             must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))]
         ) if doc_id else None
 
+        dense_limit = max(limit * settings.DENSE_POOL_FACTOR, settings.DENSE_POOL_MIN)
         dense = self.client.query_points(
             collection_name=self.collection_name,
             query=q_vec,
-            limit=max(limit * 4, 25),
+            limit=dense_limit,
             query_filter=qfilter,
         ).points
 
-        q_terms = re.findall(r"\w+", query.lower())
-        q_set = set(q_terms)
-        exact_anchors = self._extract_exact_anchors(query)
+        exact_anchors = self._extract_exact_anchors(norm_query)
+        expanded_terms = expand_indic_technical_terms(norm_query)
+        exact_anchors = list(dict.fromkeys(exact_anchors + expanded_terms))
         section_refs = [a for a in exact_anchors if re.match(r"^\d+(?:\.\d+)*$", a)]
 
-        rrf_k = 60
+        # Multilingual BM25 query expansion: prioritize English technical tokens, loanwords and section numbers
+        latin_terms = re.findall(r"[a-zA-Z0-9_\.]+", norm_query.lower())
+        all_terms = re.findall(r"\w+", norm_query.lower())
+        raw_terms = list(dict.fromkeys(exact_anchors + expanded_terms + latin_terms + all_terms))
+        
+        ENGLISH_STOPWORDS = {
+            "what", "where", "which", "when", "how", "does", "do", "did", "is", "are",
+            "was", "were", "be", "been", "being", "the", "a", "an", "and", "or", "but",
+            "if", "because", "as", "until", "while", "of", "at", "by", "for", "with",
+            "about", "against", "between", "into", "through", "during", "before",
+            "after", "above", "below", "to", "from", "up", "down", "in", "out", "on",
+            "off", "over", "under", "again", "further", "then", "once", "vs", "versus",
+            "difference", "tell", "show", "explain", "give", "list", "describe"
+        }
+        filtered_terms = [t for t in raw_terms if t not in ENGLISH_STOPWORDS and len(t) > 1]
+        stemmed_terms = [_stem(t) for t in filtered_terms if len(_stem(t)) > 2]
+        q_terms = list(dict.fromkeys(filtered_terms + stemmed_terms))
+        q_set = set(q_terms)
+
+        rrf_k = settings.RRF_K
         candidates: Dict[str, Dict[str, Any]] = {}
 
-        # ---- Dense RRF ----
+        # ---- Dense RRF (deduplicating duplicate chunk points) ----
+        dense_added = 0
+        seen_dense_keys: set[str] = set()
         for rank, h in enumerate(dense):
             payload = h.payload
             if not self._payload_matches_doc(payload, doc_id):
                 continue
+            text_snippet = payload.get("text_content", "")[:120].strip().lower()
+            if text_snippet in seen_dense_keys:
+                continue
+            seen_dense_keys.add(text_snippet)
+            dense_added += 1
+
+            h_sim = max(0.0, float(getattr(h, "score", 0.0) or 0.0))
+            dense_rank_bonus = rrf_k / (rrf_k + dense_added)
             candidates[h.id] = {
                 "payload": payload,
-                "score": 1.0 / (rrf_k + rank + 1) + 0.35 * float(h.score),
+                "score": settings.DENSE_WEIGHT * h_sim + 0.15 * dense_rank_bonus,
             }
 
-        # ---- BM25 fusion ----
+        # ---- BM25 fusion (deduplicating duplicate chunk points) ----
         if self._bm25 is not None and self._bm25_ids:
             bm25_scores = self._bm25.get_scores(q_terms)
             top_idx = sorted(
                 range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True
-            )[:30]
+            )
+            max_bm25 = max([bm25_scores[i] for i in top_idx] + [1.0])
+            bm25_weight = 1.0 - settings.DENSE_WEIGHT
+            bm25_added = 0
+            seen_bm25_keys: set[str] = set()
+
             for rank, idx in enumerate(top_idx):
                 if bm25_scores[idx] <= 0:
                     continue
                 payload = self._bm25_payloads[idx]
                 if not self._payload_matches_doc(payload, doc_id):
                     continue
+
+                text_snippet = payload.get("text_content", "")[:120].strip().lower()
+                if text_snippet in seen_bm25_keys:
+                    continue
+                seen_bm25_keys.add(text_snippet)
+
                 pid = self._bm25_ids[idx]
-                add = 1.0 / (rrf_k + rank + 1)
+                norm_bm25 = float(bm25_scores[idx]) / max_bm25
+                bm25_rank_bonus = rrf_k / (rrf_k + bm25_added + 1)
+                add = bm25_weight * norm_bm25 + 0.15 * bm25_rank_bonus
+                bm25_added += 1
+
                 if pid in candidates:
                     candidates[pid]["score"] += add
                 else:
                     candidates[pid] = {"payload": payload, "score": add}
+
+                if bm25_added >= settings.BM25_TOP_N:
+                    break
 
         # ---- Anchor boost ----
         if exact_anchors:
@@ -508,23 +653,26 @@ class VectorStoreManager:
                         hits += 3 if anch in section_refs else 1
                 if hits == 0:
                     continue
-                boost = 0.25 * hits
+                boost = 0.25 * min(hits, 3)
                 if pid in candidates:
                     candidates[pid]["score"] += boost
                 else:
                     candidates[pid] = {"payload": payload, "score": boost}
 
+                # Only boost neighbor if on the SAME page to prevent cross-page citation leakage
                 nkey = (payload.get("doc_id", ""), payload.get("chunk_index", -1) + 1)
                 neighbor = self._chunk_by_index.get(nkey)
                 if neighbor and self._payload_matches_doc(neighbor["payload"], doc_id):
-                    npid = neighbor["id"]
-                    if npid in candidates:
-                        candidates[npid]["score"] += boost * 0.6
-                    else:
-                        candidates[npid] = {
-                            "payload": neighbor["payload"],
-                            "score": boost * 0.6,
-                        }
+                    if neighbor["payload"].get("page_number") == payload.get("page_number"):
+                        npid = neighbor["id"]
+                        n_add = boost * settings.NEIGHBOR_BOOST
+                        if npid in candidates:
+                            candidates[npid]["score"] += n_add
+                        else:
+                            candidates[npid] = {
+                                "payload": neighbor["payload"],
+                                "score": n_add,
+                            }
 
         # ---- FORCE-INCLUDE anchor chunks ----
         forced_ids = set()
@@ -539,53 +687,39 @@ class VectorStoreManager:
                                 payload = self._bm25_payloads[i]
                                 break
                         if payload and self._payload_matches_doc(payload, doc_id):
-                            candidates[pid] = {"payload": payload, "score": 100.0}
+                            candidates[pid] = {"payload": payload, "score": 2.0}
                     else:
-                        candidates[pid]["score"] = 100.0 # Boost to top
+                        candidates[pid]["score"] += 2.0 # Proportional section boost
         # ---- Score & overlap ----
         scored: List[Dict[str, Any]] = []
         for pid, c in candidates.items():
             text = c["payload"]["text_content"]
-            text_terms = set(re.findall(r"\w+", text.lower()))
+            raw_terms = re.findall(r"\w+", text.lower())
+            text_terms = set(raw_terms) | {_stem(w) for w in raw_terms if len(_stem(w)) > 2}
             overlap = len(q_set & text_terms) / max(1, len(q_set))
             scored.append({
                 "text": text,
                 "page": c["payload"]["page_number"],
-                "score": c["score"] + 0.15 * overlap,
+                "score": c["score"] + settings.OVERLAP_WEIGHT * overlap,
                 "section": c["payload"].get("section", ""),
             })
 
         scored.sort(key=lambda x: x["score"], reverse=True)
 
-        # ---- Dedupe ----
+        # ---- Dedupe by text and limit chunks per page ----
         seen: set[str] = set()
+        seen_pages: Dict[Any, int] = {}
         deduped: List[Dict[str, Any]] = []
         for s in scored:
             key = re.sub(r"\s+", " ", s["text"]).strip().lower()
             if key in seen:
                 continue
+            pg = s.get("page")
+            if pg is not None and seen_pages.get(pg, 0) >= settings.SEARCH_LIMIT_PER_SECTION:
+                continue
             seen.add(key)
+            seen_pages[pg] = seen_pages.get(pg, 0) + 1
             deduped.append(s)
-
-        # ---- Guarantee one chunk per referenced section ----
-        if section_refs:
-            guaranteed: List[Dict[str, Any]] = []
-            gkeys: set[str] = set()
-            for sec in section_refs:
-                sec_re = re.compile(rf"(?:^|\b|§){re.escape(sec)}(?:\b|\.)")
-                for s in deduped:
-                    if sec_re.search(s.get("section", "")) or sec_re.search(s["text"]):
-                        k = re.sub(r"\s+", " ", s["text"]).strip().lower()
-                        if k not in gkeys:
-                            guaranteed.append(s)
-                            gkeys.add(k)
-                        break
-            if guaranteed:
-                remainder = [
-                    s for s in deduped
-                    if re.sub(r"\s+", " ", s["text"]).strip().lower() not in gkeys
-                ]
-                deduped = guaranteed + remainder
 
         # ---- Section diversity ----
         top_k = deduped[:limit]
@@ -625,26 +759,24 @@ class VectorStoreManager:
                 diversified_keys.add(k)
 
             top_k = diversified[:limit]
-        # Ensure forced anchors are ALWAYS in the top results, even if deduped or capped
+
+        # ---- Guarantee representation for referenced sections ----
         if section_refs:
-            final_result = []
-            seen_final = set()
-            # First, add the forced anchor chunks
-            for pid in forced_ids:
+            guaranteed_final: List[Dict[str, Any]] = []
+            seen_sec_names: set[str] = set()
+            for sec in section_refs:
+                sec_re = re.compile(rf"(?:^|\b|§){re.escape(sec)}(?:\b|\.)")
                 for s in deduped:
-                    # We can't match by pid directly in deduped, so match by text
-                    if s["page"] in [c["payload"]["page_number"] for c in candidates.values() if c["payload"].get("page_number") == s["page"]]:
-                         pass 
-            # (Simplified approach below)
-            
-            # Actually, the easiest way is to just override the top_k with guaranteed chunks
-            guaranteed_final = []
-            for s in deduped:
-                if any(re.search(rf"(?:^|\b|§){re.escape(sec)}(?:\b|\.)", s.get("section","") + " " + s["text"]) for sec in section_refs):
-                    guaranteed_final.append(s)
-            
+                    cand_sec = s.get("section", "")
+                    cand_txt = s.get("text", "")
+                    if sec_re.search(cand_sec) or sec_re.search(cand_txt):
+                        if s not in guaranteed_final and cand_sec not in seen_sec_names:
+                            guaranteed_final.append(s)
+                            if cand_sec:
+                                seen_sec_names.add(cand_sec)
+                            break
+
             if guaranteed_final:
-                # Put the guaranteed chunks first, then fill with the rest
                 top_k = guaranteed_final + [x for x in top_k if x not in guaranteed_final]
                 top_k = top_k[:limit]
 
