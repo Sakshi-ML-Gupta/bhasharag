@@ -9,6 +9,11 @@ from typing import List, Dict, Any, Optional
 from groq import AsyncGroq, RateLimitError, APIConnectionError
 from config import settings
 from services.vector_db import normalize_indic_digits
+from services.language_config import (
+    EXPECTED_OUTPUT_SCRIPTS,
+    inspect_scripts,
+    resolve_language_alias,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +95,7 @@ def get_localized_refusal(lang: str = "en", script: str = "Native") -> str:
 
 class GroundedRAGEngine:
     def __init__(self):
-        self.groq_client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+        self.groq_client = AsyncGroq(api_key=settings.GROQ_API_KEY, timeout=30.0)
         self.active_model = settings.LLM_MODEL
         self._response_cache: Dict[str, Dict[str, Any]] = {}
 
@@ -99,7 +104,7 @@ class GroundedRAGEngine:
         self,
         messages: List[Dict[str, str]],
         max_tokens: int = 450,
-    ) -> str:
+    ) -> tuple[str, Dict[str, int]]:
         delays = [1.0, 2.5]
 
         for attempt in range(len(delays) + 1):
@@ -126,13 +131,20 @@ class GroundedRAGEngine:
                 content = message.content
                 refusal = getattr(message, "refusal", None)
                 finish_reason = choice.finish_reason
+                usage = getattr(resp, "usage", None)
+                token_info = {
+                    "input_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                    "output_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                }
 
                 logger.info(
-                    "[rag] LLM response: model=%s elapsed=%.2fs finish_reason=%s len=%s",
+                    "[rag] LLM response: model=%s elapsed=%.2fs finish_reason=%s len=%s in_tok=%d out_tok=%d",
                     self.active_model,
                     elapsed,
                     finish_reason,
                     len(content) if isinstance(content, str) else 0,
+                    token_info["input_tokens"],
+                    token_info["output_tokens"],
                 )
 
                 if refusal:
@@ -141,7 +153,7 @@ class GroundedRAGEngine:
                 if not isinstance(content, str) or not content.strip():
                     raise RuntimeError(f"The language model returned empty content (finish_reason={finish_reason}).")
 
-                return content.strip()
+                return content.strip(), token_info
 
             except RateLimitError as e:
                 err = str(e).lower()
@@ -221,6 +233,72 @@ class GroundedRAGEngine:
             self._response_cache.pop(next(iter(self._response_cache)))
         self._response_cache[key] = val
 
+    @staticmethod
+    def _validate_response_language(
+        text: str,
+        target_lang: str,
+        target_script: str = "Native",
+        lid_detector: Any = None,
+        raw_len: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Validate output language, script compliance, repetition collapse, and emptiness.
+        Combines deterministic Unicode script inspection with IndicLID when available.
+        """
+        if not text or len(text.strip()) < 10:
+            return {"valid": False, "reason": "empty_or_too_short", "detected_lang": "unknown", "script_ratio": 0.0}
+
+        # Check if repetition-loop pruning stripped >35% of the response
+        if raw_len and raw_len > 60 and len(text) < raw_len * 0.65:
+            return {"valid": False, "reason": "repetition_loop_collapse", "detected_lang": target_lang, "script_ratio": 0.0}
+
+        canonical = resolve_language_alias(target_lang) or target_lang
+        script_info = inspect_scripts(text)
+        counts = script_info["counts"]
+        total_alpha = script_info["total_alpha"]
+
+        if total_alpha == 0:
+            return {"valid": False, "reason": "no_alphabetic_content", "detected_lang": "unknown", "script_ratio": 0.0}
+
+        if target_script == "Latin" or canonical == "en":
+            latn_ratio = counts.get("Latn", 0) / total_alpha
+            if latn_ratio < 0.45:
+                return {"valid": False, "reason": f"expected_latin_got_{script_info['dominant_script']}", "detected_lang": "unknown", "script_ratio": round(latn_ratio, 3)}
+            return {"valid": True, "reason": "ok", "detected_lang": canonical, "script_ratio": round(latn_ratio, 3)}
+
+        expected_scripts = EXPECTED_OUTPUT_SCRIPTS.get(canonical, [])
+        if expected_scripts:
+            exp_chars = sum(counts.get(s, 0) for s in expected_scripts)
+            exp_ratio = exp_chars / total_alpha
+            if exp_ratio < 0.25:
+                return {
+                    "valid": False,
+                    "reason": f"wrong_script_expected_{expected_scripts}_got_{script_info['dominant_script']}",
+                    "detected_lang": "en" if script_info["dominant_script"] == "Latn" else "unknown",
+                    "script_ratio": round(exp_ratio, 3),
+                }
+        else:
+            exp_ratio = 1.0
+
+        detected_lang = canonical
+        if lid_detector is not None and hasattr(lid_detector, "detect_language_detailed"):
+            lid_res = lid_detector.detect_language_detailed(text)
+            detected_lang = lid_res.get("language", canonical)
+            conf = float(lid_res.get("confidence", 0.0))
+            # Catch high-confidence language substitution on shared scripts (e.g. hi/bn instead of brx)
+            if detected_lang != canonical and conf >= 0.80 and not lid_res.get("ambiguous", False):
+                # Allow closely related Devanagari/Arabic pairs only if target is low-resource and script matches
+                strict_no_sub = {"brx", "mr", "as", "bn", "ur", "pa", "gu", "ta", "te", "kn", "ml", "or"}
+                if canonical in strict_no_sub:
+                    return {
+                        "valid": False,
+                        "reason": f"language_substitution_expected_{canonical}_detected_{detected_lang}",
+                        "detected_lang": detected_lang,
+                        "script_ratio": round(exp_ratio, 3),
+                    }
+
+        return {"valid": True, "reason": "ok", "detected_lang": detected_lang, "script_ratio": round(exp_ratio, 3)}
+
     # ---------- Answer Generation ----------
     async def generate_answer(
         self,
@@ -229,6 +307,7 @@ class GroundedRAGEngine:
         explicit_lang: str = "en",
         script: str = "Native",
         doc_id: Optional[str] = None,
+        lid_detector: Any = None,
     ) -> Dict[str, Any]:
         # Fast in-memory cache lookup (0ms latency & 0 LLM tokens on repeated queries)
         cache_key = hashlib.sha256(
@@ -248,13 +327,27 @@ class GroundedRAGEngine:
         }
 
         if not contexts:
-            return not_found
+            return {
+                **not_found,
+                "actual_output_language": explicit_lang,
+                "translation_status": "not_needed",
+                "language_validation_status": "passed",
+                "token_usage": {"input_tokens": 0, "output_tokens": 0, "llm_calls": 0},
+                "timings": {"llm_s": 0.0, "validation_s": 0.0},
+            }
 
         # Gate on relevance score
         max_score = max(float(c.get("score", 0.0) or 0.0) for c in contexts)
         if max_score < settings.MIN_RELEVANCE_SCORE:
             logger.info("[rag] Max retrieval score %.3f < %.3f (not found)", max_score, settings.MIN_RELEVANCE_SCORE)
-            return not_found
+            return {
+                **not_found,
+                "actual_output_language": explicit_lang,
+                "translation_status": "not_needed",
+                "language_validation_status": "passed",
+                "token_usage": {"input_tokens": 0, "output_tokens": 0, "llm_calls": 0},
+                "timings": {"llm_s": 0.0, "validation_s": 0.0},
+            }
 
         # Deduplicate retrieved contexts
         contexts = self._dedupe_contexts(contexts)
@@ -404,30 +497,18 @@ class GroundedRAGEngine:
 
         # Grounded, token-efficient system prompt with precise reasoning rules
         system_prompt = (
-            "You are a document-grounded multilingual question-answering assistant.\n"
-            "Answer the user's question using ONLY the supplied document context.\n"
-            "Do not assume or invent facts outside the provided context.\n"
-            f"If the answer cannot be answered from the context, respond clearly with: '{refusal_text}'\n"
-            "For comparison or enumeration questions, include all relevant details from the context.\n"
-            "Preserve technical terms, names, numbers, identifiers, and formulas accurately.\n"
-            "Mention the source page number as [Page X] for every important factual claim. Cite ONLY the exact page where that claim appears in the context.\n"
-            "Do not invent page numbers.\n"
-            f"Target Language: {answer_language}.\n"
-            f"Writing Script: {script}.\n"
+            "You are a document-grounded multilingual QA assistant. Answer using ONLY <DOCUMENT_CONTEXT>.\n"
+            "Do not invent facts, analogies, columns, or page numbers.\n"
+            f"If the context is completely unrelated to the question, reply ONLY with: '{refusal_text}'\n"
+            "Cite exact supporting pages inline as [Page X]. Preserve technical identifiers, code, numbers, and formulas.\n"
+            f"Target Language: {answer_language} | Script: {script}.\n"
             f"{script_instruction}\n\n"
-            "FACTUAL RIGOR & REASONING RULES:\n"
-            "1. When multiple items or options are asked (e.g. (a), (b), (c)...), systematically analyze EACH item individually against the document context.\n"
-            "2. Distinguish phonetic transliteration (script adaptation of loanwords or names) from semantic translation.\n"
-            "3. Distinguish architectural layers described in the document (e.g. client/browser vs. server runtime vs. disk/database persistence).\n"
-            "4. When technical algorithms, protocols, or data structures are mentioned in the context, cite their specific documented names and identifiers.\n"
-            "5. Analyze whether components are described as complementary or integrated before assuming or stating contradictions.\n"
-            "6. Answer every part of multi-part questions thoroughly using the provided context.\n"
-            "7. Strict Negative Grounding & Anti-Hallucination Rule: Rely ONLY on stated facts in the context. Do NOT invent analogies, metaphors, real-world examples, or unmentioned technical fields/platforms (e.g., do not invent newspaper analogies or extra database columns). If an attribute is not documented, state that it is not documented.\n"
-            f"8. Absence & Verification Questions: When a question asks about a specific section or whether a language, feature, or example appears in the document (e.g. 'apart from the dropdown', 'does Section X show Y?'), and the relevant section/page IS present in the context, NEVER output '{refusal_text}'. Instead, describe what the retrieved section/page actually contains and state clearly if the requested item/example is not documented there, citing [Page X]. Only output '{refusal_text}' if the retrieved context is completely unrelated to the question.\n\n"
-            "QUALITY REQUIREMENTS:\n"
-            "- Be concise, direct, and factual. Avoid conversational preamble or repetitive filler.\n"
-            "- If you cannot reliably formulate the answer in the requested language/script, "
-            "do not fabricate gibberish text; report that a reliable answer could not be generated."
+            "RULES:\n"
+            "1. Multi-part/enumeration: address every item/option individually with all relevant details.\n"
+            "2. Distinguish transliteration vs semantic translation, and architectural layers (client vs server runtime vs disk/DB).\n"
+            "3. Analyze whether components are complementary before stating contradictions.\n"
+            "4. Absence/Verification: if a queried section/page is in context and shows an item/example is absent (e.g. 'apart from dropdown', 'does Section X show Y?'), NEVER output the refusal above—describe what the page shows and state clearly that the item is absent, citing [Page X].\n"
+            "5. Be concise and factual; no preamble or filler."
         )
 
         user_prompt = f"<DOCUMENT_CONTEXT>\n{formatted_context}\n</DOCUMENT_CONTEXT>\n\nQUESTION: {query}"
@@ -446,25 +527,37 @@ class GroundedRAGEngine:
             else settings.MAX_COMPLETION_TOKENS
         )
 
+        total_in_tok = 0
+        total_out_tok = 0
+        llm_calls = 0
+        t_llm0 = time.perf_counter()
+
         try:
-            raw = await self._call_llm(
+            raw, tok_info = await self._call_llm(
                 [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
                 max_tokens=max_tokens,
             )
+            llm_calls += 1
+            total_in_tok += tok_info["input_tokens"]
+            total_out_tok += tok_info["output_tokens"]
         except Exception as e:
             logger.error("[rag] LLM call failed: %s", e)
             return {
                 "answer": f"LLM generation error: {str(e)}",
                 "citations": [],
                 "detected_lang": lang_code,
+                "actual_output_language": lang_code,
+                "translation_status": "failed",
+                "language_validation_status": "failed",
+                "token_usage": {"input_tokens": total_in_tok, "output_tokens": total_out_tok, "llm_calls": llm_calls},
+                "timings": {"llm_s": round(time.perf_counter() - t_llm0, 4), "validation_s": 0.0},
             }
 
-        answer_text = raw.strip()
-        answer_text = self._clean_repetition_loops(answer_text)
-        # Clean any stray XML tags
+        raw_len = len(raw.strip())
+        answer_text = self._clean_repetition_loops(raw.strip())
         answer_text = re.sub(r"</?ANSWER>", "", answer_text, flags=re.IGNORECASE).strip()
 
         refusal_markers = {
@@ -476,8 +569,71 @@ class GroundedRAGEngine:
         }
         refusal_markers.update(v.lower() for v in LOCALIZED_REFUSALS.values())
         refusal_markers.update(v.lower() for v in ROMANIZED_REFUSALS.values())
-        if any(m in answer_text.lower() for m in refusal_markers):
-            # If the LLM returned English refusal for a non-English query, replace with authentic native refusal
+
+        def _is_refusal(txt: str) -> bool:
+            tl = txt.lower()
+            return any(m in tl for m in refusal_markers)
+
+        t_val0 = time.perf_counter()
+        translation_status = "native_llm"
+        validation_status = "passed"
+        actual_output_lang = lang_code
+
+        if not _is_refusal(answer_text):
+            val_res = self._validate_response_language(
+                answer_text,
+                target_lang=lang_code,
+                target_script=script,
+                lid_detector=lid_detector,
+                raw_len=raw_len,
+            )
+            actual_output_lang = val_res.get("detected_lang", lang_code)
+            if not val_res["valid"]:
+                logger.warning(
+                    "[rag] Language validation failed (%s) for target=%s/%s; attempting single controlled retry.",
+                    val_res["reason"], lang_code, script,
+                )
+                retry_msg = (
+                    f"CORRECTION REQUIRED: Your previous output failed validation ({val_res['reason']}). "
+                    f"Rewrite the grounded answer STRICTLY in {answer_language} ({script} script) without repetition loops, preserving [Page X] citations."
+                )
+                try:
+                    raw2, tok2 = await self._call_llm(
+                        [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                            {"role": "assistant", "content": answer_text[:300]},
+                            {"role": "user", "content": retry_msg},
+                        ],
+                        max_tokens=max_tokens,
+                    )
+                    llm_calls += 1
+                    total_in_tok += tok2["input_tokens"]
+                    total_out_tok += tok2["output_tokens"]
+                    cand2 = self._clean_repetition_loops(re.sub(r"</?ANSWER>", "", raw2.strip(), flags=re.IGNORECASE).strip())
+                    val2 = self._validate_response_language(
+                        cand2, target_lang=lang_code, target_script=script, lid_detector=lid_detector, raw_len=len(raw2.strip())
+                    )
+                    if val2["valid"]:
+                        answer_text = cand2
+                        actual_output_lang = val2.get("detected_lang", lang_code)
+                        translation_status = "corrected_retry"
+                        validation_status = "corrected"
+                    else:
+                        if cand2 and len(cand2) > len(answer_text):
+                            answer_text = cand2
+                        actual_output_lang = val2.get("detected_lang", actual_output_lang)
+                        translation_status = "validation_failed"
+                        validation_status = f"failed:{val2['reason']}"
+                except Exception as retry_err:
+                    logger.warning("[rag] Controlled retry failed: %s", retry_err)
+                    translation_status = "validation_failed"
+                    validation_status = f"failed:{val_res['reason']}"
+
+        validation_s = round(time.perf_counter() - t_val0, 4)
+        llm_s = round(time.perf_counter() - t_llm0 - validation_s, 4)
+
+        if _is_refusal(answer_text):
             if "information not found" in answer_text.lower() and lang_code != "en":
                 answer_text = refusal_text
 
@@ -485,6 +641,11 @@ class GroundedRAGEngine:
                 "answer": answer_text,
                 "citations": [],
                 "detected_lang": lang_code,
+                "actual_output_language": lang_code,
+                "translation_status": translation_status,
+                "language_validation_status": validation_status,
+                "token_usage": {"input_tokens": total_in_tok, "output_tokens": total_out_tok, "llm_calls": llm_calls},
+                "timings": {"llm_s": max(0.0, llm_s), "validation_s": validation_s},
             }
             self._cache_put(cache_key, result)
             return result
@@ -543,6 +704,11 @@ class GroundedRAGEngine:
             "answer": answer_text,
             "citations": final_citations,
             "detected_lang": lang_code,
+            "actual_output_language": actual_output_lang,
+            "translation_status": translation_status,
+            "language_validation_status": validation_status,
+            "token_usage": {"input_tokens": total_in_tok, "output_tokens": total_out_tok, "llm_calls": llm_calls},
+            "timings": {"llm_s": max(0.0, llm_s), "validation_s": validation_s},
         }
 
         self._cache_put(cache_key, result)

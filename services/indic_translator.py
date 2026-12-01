@@ -1,14 +1,23 @@
 
 import gc
+import hashlib
 import logging
 import re
+import time
 import traceback
+from collections import OrderedDict
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, Any, List, Optional
 
 import torch
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 from IndicTransToolkit import IndicProcessor
+from services.language_config import (
+    LANGUAGE_REGISTRY,
+    UNIQUE_SCRIPT_TO_ISO,
+    inspect_scripts,
+    resolve_language_alias,
+)
 
 try:
     import fasttext
@@ -65,6 +74,9 @@ EN_INDIC_MODEL = "ai4bharat/indictrans2-en-indic-dist-200M"
 
 
 class IndicTranslator:
+    CACHE_MAX_SIZE = 1024
+    CACHE_TTL_SEC = 3600
+
     def __init__(self):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -73,14 +85,16 @@ class IndicTranslator:
             self.device,
         )
 
-        self.processor = IndicProcessor(inference=True)
+        # Lazy-init IndicProcessor so startup/detection does not pay translation init cost unnecessarily
+        self._processor = None
 
         # Load only the translation direction currently needed.
         self.active_direction = None
         self.active_tokenizer = None
         self.active_model = None
 
-        # Cache translated refusal messages.
+        # Bounded LRU+TTL translation cache: key -> (translated_text, timestamp)
+        self._translation_cache: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._refusal_cache = {
             "en": REFUSAL_EN,
         }
@@ -90,6 +104,12 @@ class IndicTranslator:
         logger.info(
             "[IndicTranslator] Initialized. Translation models will load on demand."
         )
+
+    @property
+    def processor(self):
+        if self._processor is None:
+            self._processor = IndicProcessor(inference=True)
+        return self._processor
 
     # --------------------------------------------------
     # IndicLID loading
@@ -171,22 +191,22 @@ class IndicTranslator:
 
     @staticmethod
     def _resolve_language_code(language: str) -> str:
-        """Accept either ISO codes or FLORES language codes."""
-
+        """Accept ISO codes, aliases, or FLORES language codes."""
         if not language:
             raise ValueError("Language code cannot be empty.")
 
-        language = language.strip()
+        raw = language.strip()
+        canonical = resolve_language_alias(raw)
+        if canonical and canonical in LANG_CODE_MAP:
+            return LANG_CODE_MAP[canonical]
 
-        if language in LANG_CODE_MAP:
-            return LANG_CODE_MAP[language]
+        if raw in LANG_CODE_MAP:
+            return LANG_CODE_MAP[raw]
 
-        if language in FLORES_TO_ISO:
-            return language
+        if raw in FLORES_TO_ISO:
+            return raw
 
-        raise ValueError(
-            f"Unsupported language code: {language}"
-        )
+        raise ValueError(f"Unsupported language code: {language}")
 
     # --------------------------------------------------
     # Language detection
@@ -256,135 +276,130 @@ class IndicTranslator:
         return None    
 
     
-    def detect_language(self, text: str) -> str:
-        """
-            Detect all supported Indian languages and English.
+    # Romanized Indic function-word cues for code-mixed technical queries
+    _ROMAN_HI_MARKERS = {"kya", "kaise", "kaisa", "kaisi", "hai", "hain", "mein", "nahi", "nahin", "kahan", "kaun", "kyun", "kyon", "ka", "ke", "ki", "ko", "aur", "par", "se", "batao", "samjhao"}
+    _ROMAN_MR_MARKERS = {"madhe", "ahe", "aahe", "kasa", "kashi", "kase", "kay", "kaay", "kon", "kuthe", "kothe", "mhanje", "ani", "pan", "sanga", "spashta", "tyat", "yacha"}
 
-            Native-script text uses the native IndicLID model.
-            Romanized text uses the Roman IndicLID model.
+    def detect_language_detailed(self, text: str) -> Dict[str, Any]:
         """
-
+        Detect input language, script, confidence, and ambiguity without LLM calls.
+        Preserves distinct Indic languages (Bodo, Dogri, Konkani, Kashmiri, Maithili, etc.).
+        """
         if not text or not text.strip():
-            return "en"
+            return {"language": "en", "script": "Latin", "confidence": 0.0, "ambiguous": True, "method": "empty_fallback"}
 
-        cleaned = text.replace("\n", " ").strip()
+        # Strip code blocks, inline code, URLs, and route paths so technical tokens do not skew LID
+        cleaned = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+        cleaned = re.sub(r"`[^`]+`", " ", cleaned)
+        cleaned = re.sub(r"https?://\S+|/[a-zA-Z0-9_/\-]+", " ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            return {"language": "en", "script": "Latin", "confidence": 0.5, "ambiguous": True, "method": "code_only_fallback"}
 
+        script_info = inspect_scripts(cleaned)
+        counts = script_info["counts"]
+        total_alpha = max(1, script_info["total_alpha"])
         models = getattr(self, "lid_models", {}) or {}
 
-    # Select the model according to the writing system.
-        model_kind = (
-            "roman" if self._has_latin_script(cleaned) else "native"
-        )
+        # 1. Deterministic script-unique detection (if >= 2 chars or >= 15% of alpha)
+        for sname, iso in UNIQUE_SCRIPT_TO_ISO.items():
+            if counts.get(sname, 0) >= 2 and (counts[sname] / total_alpha >= 0.15 or counts[sname] >= 4):
+                return {"language": iso, "script": "Native", "confidence": 1.0, "ambiguous": False, "method": f"unicode_{sname}"}
 
-        selected_model = models.get(model_kind)
+        # 2-4. Shared Indic scripts (pick the dominant shared script so minor mixed-script loanwords don't hijack)
+        shared_candidates = [(s, counts.get(s, 0)) for s in ("Deva", "Beng", "Arab")]
+        dom_shared, dom_count = max(shared_candidates, key=lambda x: x[1])
 
-    # Try the selected IndicLID model.
-        if selected_model is not None:
+        if dom_shared == "Beng" and dom_count >= 2 and (dom_count / total_alpha >= 0.15 or dom_count >= 4):
+            if any(ch in cleaned for ch in ("ৰ", "ৱ")):
+                return {"language": "as", "script": "Native", "confidence": 0.98, "ambiguous": False, "method": "unicode_as_char"}
+            native_model = models.get("native")
+            if native_model is not None:
+                try:
+                    labels, scores = native_model.predict(cleaned, k=2)
+                    top_iso = self._label_to_iso(labels[0])
+                    conf = float(scores[0])
+                    if top_iso in ("as", "bn", "mni") and conf >= 0.45:
+                        return {"language": top_iso, "script": "Native", "confidence": round(conf, 4), "ambiguous": False, "method": "indiclid_ftn"}
+                except Exception:
+                    logger.exception("[LID] Native Bengali-Assamese prediction failed.")
+            return {"language": "bn", "script": "Native", "confidence": 0.5, "ambiguous": True, "method": "script_beng_fallback"}
+
+        if dom_shared == "Arab" and dom_count >= 2 and (dom_count / total_alpha >= 0.15 or dom_count >= 4):
+            if any(ch in cleaned for ch in ("ٛ", "ٲ", "ؠ", "ۄ", "ۆ", "ێ", "ࢷ")):
+                return {"language": "ks", "script": "Native", "confidence": 0.95, "ambiguous": False, "method": "unicode_ks_char"}
+            if any(ch in cleaned for ch in ("ٻ", "ڀ", "ٿ", "ٽ", "ڄ", "ڇ", "ڊ", "ڍ", "ڌ", "ڏ", "ڙ", "ڦ", "ڪ", "ڳ", "ڱ", "ڻ")):
+                return {"language": "sd", "script": "Native", "confidence": 0.95, "ambiguous": False, "method": "unicode_sd_char"}
+            native_model = models.get("native")
+            if native_model is not None:
+                try:
+                    labels, scores = native_model.predict(cleaned, k=2)
+                    top_iso = self._label_to_iso(labels[0])
+                    conf = float(scores[0])
+                    if top_iso in ("ur", "ks", "sd") and conf >= 0.45:
+                        return {"language": top_iso, "script": "Native", "confidence": round(conf, 4), "ambiguous": False, "method": "indiclid_ftn"}
+                except Exception:
+                    logger.exception("[LID] Native Perso-Arabic prediction failed.")
+            return {"language": "ur", "script": "Native", "confidence": 0.5, "ambiguous": True, "method": "script_arab_fallback"}
+
+        if dom_shared == "Deva" and dom_count >= 2 and (dom_count / total_alpha >= 0.15 or dom_count >= 4):
+            native_model = models.get("native")
+            if native_model is not None:
+                try:
+                    labels, scores = native_model.predict(cleaned, k=2)
+                    top_iso = self._label_to_iso(labels[0])
+                    conf = float(scores[0])
+                    margin = conf - float(scores[1]) if len(scores) > 1 else conf
+                    logger.info("[LID] model=native label=%s confidence=%.3f", labels[0], conf)
+                    if top_iso in ("hi", "mr", "ne", "sa", "mai", "brx", "doi", "gom", "ks") and conf >= 0.45:
+                        return {
+                            "language": top_iso,
+                            "script": "Native",
+                            "confidence": round(conf, 4),
+                            "ambiguous": conf < 0.60 and margin < 0.15,
+                            "method": "indiclid_ftn",
+                        }
+                except Exception:
+                    logger.exception("[LID] Native Devanagari prediction failed.")
+            return {"language": "hi", "script": "Native", "confidence": 0.4, "ambiguous": True, "method": "script_deva_fallback"}
+
+        # 5. Latin script (English or Romanized Indic / Code-mixed)
+        words = re.findall(r"[a-zA-Z]+", cleaned.lower())
+        word_set = set(words)
+        mr_hits = len(word_set & self._ROMAN_MR_MARKERS)
+        hi_hits = len(word_set & self._ROMAN_HI_MARKERS)
+
+        roman_model = models.get("roman")
+        top_iso, conf, margin = "en", 0.0, 0.0
+        if roman_model is not None:
             try:
-                labels, scores = selected_model.predict(
-                    cleaned,
-                    k=1,
-                )
-
-                label = labels[0]
-                confidence = float(scores[0])
-                detected = self._label_to_iso(label)
-
-                logger.info(
-                    "[LID] model=%s label=%s confidence=%.3f",
-                    model_kind,
-                    label,
-                    confidence,
-                )
-
-                if detected and confidence >= 0.40:
-                    return detected
-
+                labels, scores = roman_model.predict(cleaned, k=2)
+                top_iso = self._label_to_iso(labels[0]) or "en"
+                conf = float(scores[0])
+                margin = conf - float(scores[1]) if len(scores) > 1 else conf
+                logger.info("[LID] model=roman label=%s confidence=%.3f", labels[0], conf)
             except Exception:
-                logger.exception(
-                    "[LID] Prediction failed using %s model.",
-                    model_kind,
-                )
+                logger.exception("[LID] Roman prediction failed.")
 
-    # Try the other model if the preferred model is unavailable
-    # or produces a low-confidence / unsupported prediction.
-        fallback_kind = (
-            "native" if model_kind == "roman" else "roman"
-        )
-        fallback_model = models.get(fallback_kind)
+        # Code-mixed Romanized Marathi/Hindi with English technical terms
+        if mr_hits >= 2 or (mr_hits >= 1 and top_iso == "mr"):
+            return {"language": "mr", "script": "Latin", "confidence": max(0.75, round(conf, 4)), "ambiguous": False, "method": "roman_marker_mr"}
+        if hi_hits >= 2 or (hi_hits >= 1 and top_iso in ("hi", "pa", "ur")):
+            return {"language": "hi", "script": "Latin", "confidence": max(0.75, round(conf, 4)), "ambiguous": False, "method": "roman_marker_hi"}
 
-        if fallback_model is not None:
-            try:
-                labels, scores = fallback_model.predict(
-                    cleaned,
-                    k=1,
-                )
+        if top_iso == "en":
+            is_short_ambig = len(words) <= 1 or len(cleaned) <= 3 or (len(words) <= 2 and conf < 0.70)
+            return {"language": "en", "script": "Latin", "confidence": round(conf, 4), "ambiguous": is_short_ambig, "method": "indiclid_ftr"}
 
-                label = labels[0]
-                confidence = float(scores[0])
-                detected = self._label_to_iso(label)
+        # Require higher confidence for non-English Romanized predictions to avoid misclassifying English technical queries
+        if conf >= 0.60 and margin >= 0.10 and len(words) >= 3:
+            return {"language": top_iso, "script": "Latin", "confidence": round(conf, 4), "ambiguous": False, "method": "indiclid_ftr"}
 
-                logger.info(
-                    "[LID] fallback_model=%s label=%s confidence=%.3f",
-                    fallback_kind,
-                    label,
-                    confidence,
-                )
+        return {"language": "en", "script": "Latin", "confidence": round(1.0 - conf, 4), "ambiguous": len(words) <= 2, "method": "latin_default_en"}
 
-                if detected and confidence >= 0.40:
-                    return detected
-
-            except Exception:
-                logger.exception(
-                    "[LID] Fallback prediction failed."
-                )
-
-    # Script fallback: only reliable for scripts that identify
-    # a language sufficiently well.
-        for char in cleaned:
-            code = ord(char)
-
-            if 0x0980 <= code <= 0x09FF:
-                return "bn"
-
-            if 0x0A00 <= code <= 0x0A7F:
-                return "pa"
-
-            if 0x0A80 <= code <= 0x0AFF:
-                return "gu"
-
-            if 0x0B00 <= code <= 0x0B7F:
-                return "or"
-
-            if 0x0B80 <= code <= 0x0BFF:
-                return "ta"
-
-            if 0x0C00 <= code <= 0x0C7F:
-                return "te"
-
-            if 0x0C80 <= code <= 0x0CFF:
-                return "kn"
-
-            if 0x0D00 <= code <= 0x0D7F:
-                return "ml"
-
-            if 0x0600 <= code <= 0x06FF:
-            # Arabic-derived script may be Urdu or Sindhi.
-            # IndicLID is needed to distinguish them reliably.
-                return "ur"
-
-            if 0xABC0 <= code <= 0xABFF:
-                return "mni"
-
-            if 0x1C50 <= code <= 0x1C7F:
-                return "sat"
-
-    # Devanagari is shared by several supported languages.
-    # Hindi is only a fallback, not a reliable identification.
-        if self._is_devanagari(cleaned):
-            return "hi"
-
-        return "en"
+    def detect_language(self, text: str) -> str:
+        """Detect input language ISO code (backwards-compatible wrapper)."""
+        return self.detect_language_detailed(text)["language"]
 
     # --------------------------------------------------
     # Translation model loading
@@ -507,32 +522,60 @@ class IndicTranslator:
         )
 
     # --------------------------------------------------
-    # Citation protection
+    # Citation, code & identifier protection
     # --------------------------------------------------
 
-    def _protect_citations(self, text: str):
+    def _protect_citations(self, text: str, protect_code: bool = True):
         placeholders = {}
 
-        def replace(match):
-            key = f"ZXQCITATION{len(placeholders):04d}QXZ"
+        def _make_repl(match):
+            key = f"ZXQKEEP{len(placeholders):04d}QXZ"
             placeholders[key] = match.group(0)
             return key
 
-        protected_text = CITATION_RE.sub(replace, text)
+        protected_text = CITATION_RE.sub(_make_repl, text)
+        if protect_code:
+            # Protect fenced code blocks, inline code, URLs, and section references (§10.3)
+            protected_text = re.sub(r"```.*?```", _make_repl, protected_text, flags=re.DOTALL)
+            protected_text = re.sub(r"`[^`\n]+`", _make_repl, protected_text)
+            protected_text = re.sub(r"https?://\S+", _make_repl, protected_text)
+            protected_text = re.sub(r"§\s*\d+(?:\.\d+)*", _make_repl, protected_text)
 
         return protected_text, placeholders
 
     @staticmethod
     def _restore_citations(text: str, placeholders: dict) -> str:
-        for key, original_citation in placeholders.items():
+        for key, original_val in placeholders.items():
             text = re.sub(
                 re.escape(key),
-                lambda _: original_citation,
+                lambda _, val=original_val: val,
                 text,
                 flags=re.IGNORECASE,
             )
 
         return text
+
+    def _make_cache_key(self, src_flores: str, tgt_flores: str, text: str) -> str:
+        norm = re.sub(r"\s+", " ", text).strip()
+        model_ver = f"{INDIC_EN_MODEL}|{EN_INDIC_MODEL}"
+        raw = f"{src_flores}->{tgt_flores}|{model_ver}|{norm}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _cache_get(self, key: str) -> Optional[str]:
+        entry = self._translation_cache.get(key)
+        if entry is None:
+            return None
+        val, ts = entry
+        if time.time() - ts > self.CACHE_TTL_SEC:
+            self._translation_cache.pop(key, None)
+            return None
+        self._translation_cache.move_to_end(key)
+        return val
+
+    def _cache_put(self, key: str, val: str):
+        if len(self._translation_cache) >= self.CACHE_MAX_SIZE:
+            self._translation_cache.popitem(last=False)
+        self._translation_cache[key] = (val, time.time())
 
     # --------------------------------------------------
     # Text chunking
@@ -602,6 +645,131 @@ class IndicTranslator:
     # Public translation method
     # --------------------------------------------------
 
+    def translate_with_status(
+        self,
+        text: str,
+        src_lang: str = "auto",
+        tgt_lang: Optional[str] = None,
+        protect_citations: bool = True,
+        target_lang: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Translate text with explicit language-pair validation, LRU+TTL caching,
+        code/citation protection, and observable failure status (no silent fakes).
+        """
+        if not text or not text.strip():
+            return {
+                "translated_text": text,
+                "status": "skipped_empty",
+                "src_lang": src_lang,
+                "tgt_lang": tgt_lang or target_lang,
+                "cached": False,
+                "error": None,
+            }
+
+        if tgt_lang and target_lang and tgt_lang != target_lang:
+            raise ValueError("Provide either tgt_lang or target_lang, or the same value for both.")
+
+        destination = tgt_lang or target_lang
+        if not destination:
+            raise ValueError("A target language is required.")
+
+        if not src_lang or src_lang == "auto":
+            src_lang = self.detect_language(text)
+
+        try:
+            src_flores = self._resolve_language_code(src_lang)
+            tgt_flores = self._resolve_language_code(destination)
+        except ValueError as e:
+            return {
+                "translated_text": None,
+                "status": "unsupported_pair",
+                "src_lang": src_lang,
+                "tgt_lang": destination,
+                "cached": False,
+                "error": str(e),
+            }
+
+        if src_flores == tgt_flores:
+            return {
+                "translated_text": text,
+                "status": "skipped_same_lang",
+                "src_lang": src_lang,
+                "tgt_lang": destination,
+                "cached": False,
+                "error": None,
+            }
+
+        cache_key = self._make_cache_key(src_flores, tgt_flores, text)
+        cached_val = self._cache_get(cache_key)
+        if cached_val is not None:
+            return {
+                "translated_text": cached_val,
+                "status": "ok",
+                "src_lang": src_lang,
+                "tgt_lang": destination,
+                "cached": True,
+                "error": None,
+            }
+
+        logger.info("[TRANSLATE] %s -> %s | characters=%d", src_lang, destination, len(text))
+
+        working_text = text
+        placeholders = {}
+        if protect_citations:
+            working_text, placeholders = self._protect_citations(working_text, protect_code=True)
+
+        try:
+            chunks = self._split_text(working_text)
+            translated_chunks = []
+            for chunk in chunks:
+                if src_flores != "eng_Latn" and tgt_flores != "eng_Latn":
+                    intermediate = self._translate_batch([chunk], src_flores, "eng_Latn")
+                    if not intermediate or not intermediate[0].strip():
+                        raise RuntimeError("Empty intermediate pivot translation.")
+                    translated = self._translate_batch([intermediate[0]], "eng_Latn", tgt_flores)
+                else:
+                    translated = self._translate_batch([chunk], src_flores, tgt_flores)
+
+                if not translated or not translated[0].strip():
+                    raise RuntimeError("Translation model returned empty output.")
+                translated_chunks.append(translated[0])
+
+            result = " ".join(part.strip() for part in translated_chunks if part.strip())
+            if protect_citations and placeholders:
+                result = self._restore_citations(result, placeholders)
+
+            if not result.strip():
+                return {
+                    "translated_text": None,
+                    "status": "empty_output",
+                    "src_lang": src_lang,
+                    "tgt_lang": destination,
+                    "cached": False,
+                    "error": "Translated result was empty.",
+                }
+
+            self._cache_put(cache_key, result)
+            return {
+                "translated_text": result,
+                "status": "ok",
+                "src_lang": src_lang,
+                "tgt_lang": destination,
+                "cached": False,
+                "error": None,
+            }
+
+        except Exception as error:
+            logger.error("[TRANSLATE-FAIL] %s -> %s: %s", src_lang, destination, error)
+            return {
+                "translated_text": None,
+                "status": "failed",
+                "src_lang": src_lang,
+                "tgt_lang": destination,
+                "cached": False,
+                "error": str(error),
+            }
+
     def translate(
         self,
         text: str,
@@ -610,130 +778,17 @@ class IndicTranslator:
         protect_citations: bool = False,
         target_lang: Optional[str] = None,
     ) -> str:
-        """
-        Translate text between supported Indic languages and English.
-
-        Both tgt_lang and target_lang are accepted for compatibility
-        with existing application calls.
-        """
-
-        if not text or not text.strip():
-            return text
-
-        # Support both keyword names used in the project.
-        if tgt_lang and target_lang and tgt_lang != target_lang:
-            raise ValueError(
-                "Provide either tgt_lang or target_lang, "
-                "or provide the same value for both."
-            )
-
-        destination = tgt_lang or target_lang
-
-        if not destination:
-            raise ValueError(
-                "A target language is required."
-            )
-
-        # Resolve automatic source language detection.
-        if not src_lang or src_lang == "auto":
-            src_lang = self.detect_language(text)
-
-        src_flores = self._resolve_language_code(src_lang)
-        tgt_flores = self._resolve_language_code(destination)
-
-        if src_flores == tgt_flores:
-            return text
-
-        logger.info(
-            "[TRANSLATE] %s -> %s | characters=%d",
-            src_lang,
-            destination,
-            len(text),
+        """Backwards-compatible wrapper returning translated text (or original on failure)."""
+        res = self.translate_with_status(
+            text=text,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
+            protect_citations=protect_citations,
+            target_lang=target_lang,
         )
-
-        # Cache the translated refusal message.
-        if (
-            text.strip() == REFUSAL_EN
-            and src_flores == "eng_Latn"
-            and destination != "en"
-        ):
-            if destination in self._refusal_cache:
-                return self._refusal_cache[destination]
-
-        working_text = text
-        placeholders = {}
-
-        if protect_citations:
-            working_text, placeholders = self._protect_citations(
-                working_text
-            )
-
-        try:
-            chunks = self._split_text(working_text)
-
-            translated_chunks = []
-
-            for chunk in chunks:
-    # Indic -> Indic: translate through English.
-                if (
-                    src_flores != "eng_Latn"
-                    and tgt_flores != "eng_Latn"
-                ):
-                    intermediate = self._translate_batch(
-                        [chunk],
-                        src_flores,
-                        "eng_Latn",
-                    )
-
-                    if not intermediate:
-                        translated_chunks.append(chunk)
-                        continue
-
-                    translated = self._translate_batch(
-                        [intermediate[0]],
-                        "eng_Latn",
-                        tgt_flores,
-                    )
-
-                else:
-                    translated = self._translate_batch(
-                        [chunk],
-                        src_flores,
-                        tgt_flores,
-                    )
-
-                translated_chunks.append(
-                    translated[0] if translated else chunk
-                )
-            result = " ".join(
-                part.strip()
-                for part in translated_chunks
-                if part.strip()
-            )
-
-            if protect_citations and placeholders:
-                result = self._restore_citations(
-                    result,
-                    placeholders,
-                )
-
-            if text.strip() == REFUSAL_EN:
-                self._refusal_cache[destination] = result
-
-            return result
-
-        except Exception as error:
-            logger.error(
-                "[TRANSLATE-FAIL] %s -> %s: %s",
-                src_lang,
-                destination,
-                error,
-            )
-            traceback.print_exc()
-
-            # Preserve the original text rather than returning
-            # an empty or partially translated answer.
-            return text
+        if res["status"] in ("ok", "skipped_same_lang", "skipped_empty") and res["translated_text"] is not None:
+            return res["translated_text"]
+        return text
 
     # --------------------------------------------------
     # Script helpers

@@ -9,13 +9,20 @@ logger = logging.getLogger(__name__)
 
 class MongoStore:
     def __init__(self, uri: str, db_name: str):
-        self.client = AsyncIOMotorClient(uri)
+        self.client = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=2500)
         self.db = self.client[db_name]
 
         self.uploads = self.db["uploads"]
         self.sessions = self.db["chat_sessions"]
         self.messages = self.db["chat_messages"]
-        logger.info(f"[mongo] connected to {uri}/{db_name}")
+        logger.info(f"[mongo] initialized client for {db_name}")
+
+    async def ping(self) -> bool:
+        try:
+            await self.client.admin.command("ping")
+            return True
+        except Exception:
+            return False
 
     async def ensure_indexes(self):
         """Create indexes for common queries."""

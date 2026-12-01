@@ -71,7 +71,10 @@ async def lifespan(app: FastAPI):
     rag_engine = get_rag_engine()
     translator = get_translator()
     mongo = get_mongo()
-    await mongo.ensure_indexes()
+    try:
+        await mongo.ensure_indexes()
+    except Exception as e:
+        logger.warning(f"[IntelliDocs Core] MongoDB unavailable at startup (degraded mode): {e}")
     logger.info(f"[IntelliDocs Core] LLM target: {settings.LLM_MODEL}")
     yield
     logger.info("[IntelliDocs Core] Shutdown complete.")
@@ -236,60 +239,67 @@ async def process_grounded_query(
     document_id: str = Form(None),
 ):
     t0 = time.perf_counter()
+    request_id = str(uuid.uuid4())[:8]
 
     query = (query or "").strip()
     if not query:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
+    if len(query) > 4000:
+        raise HTTPException(status_code=400, detail="Query exceeds maximum length of 4000 characters.")
 
     trans = get_translator()
     vm = get_vector_manager()
     engine = get_rag_engine()
     db = get_mongo()
 
-    # 1. Create a session if the frontend did not provide one.
+    # 1. Create a session if the frontend did not provide one (degrade gracefully if Mongo is offline).
     if not session_id:
         session_id = str(uuid.uuid4())
-        await db.create_session(session_id)
-
-    # 2. Detect the user's language automatically unless explicitly supplied.
-    requested_lang = (lang or "auto").strip().lower()
-
-    if requested_lang in ("", "auto"):
         try:
-            query_lang = trans.detect_language(query)
-        except Exception:
-            logger.exception("[CHAT] Language detection failed.")
-            query_lang = "en"
+            await db.create_session(session_id)
+        except Exception as e:
+            logger.warning("[%s] Could not persist new session: %s", request_id, e)
+
+    # 2. Detect actual input language independently from requested response language.
+    t_lid0 = time.perf_counter()
+    try:
+        lid_info = trans.detect_language_detailed(query)
+        input_language = lid_info["language"]
+        input_script = lid_info["script"]
+    except Exception:
+        logger.exception("[%s] Language detection failed.", request_id)
+        lid_info = {"language": "en", "script": "Latin", "confidence": 0.0, "ambiguous": True}
+        input_language = "en"
+        input_script = "Latin"
+    t_lid = round(time.perf_counter() - t_lid0, 4)
+
+    from services.language_config import resolve_language_alias
+    raw_req = (lang or "auto").strip().lower()
+    if raw_req in ("", "auto"):
+        requested_response_language = input_language
+        response_script = input_script
     else:
-        query_lang = requested_lang
-
-    if not query_lang:
-        query_lang = "en"
-    # Detect the writing script independently from the language.
-    query_script = (
-        "Latin"
-        if trans._has_latin_script(query)
-        else "Native"
-    )
+        requested_response_language = resolve_language_alias(raw_req) or raw_req
+        # If user explicitly requested a language, use Native script unless they wrote Romanized in that same language
+        response_script = input_script if (requested_response_language == input_language and input_script == "Latin" and requested_response_language != "en") else ("Latin" if requested_response_language == "en" else "Native")
 
     logger.info(
-        "[CHAT] detected_language=%s detected_script=%s",
-        query_lang,
-        query_script,
-    )
-
-    logger.info(
-        "[CHAT] detected_language=%s document_id=%s session_id=%s",
-        query_lang,
+        "[%s] [CHAT] input_lang=%s(%s, conf=%.2f) requested_lang=%s(%s) doc=%s qlen=%d",
+        request_id,
+        input_language,
+        input_script,
+        lid_info.get("confidence", 0.0),
+        requested_response_language,
+        response_script,
         document_id,
-        session_id,
+        len(query),
     )
 
     # 3. Save the original user query. Never replace it with a translation.
     try:
         await db.save_message(session_id, "user", query)
-    except Exception:
-        logger.exception("[CHAT] Could not save user message.")
+    except Exception as e:
+        logger.warning("[%s] Could not save user message: %s", request_id, e)
 
     # 4. Retrieve relevant chunks with adaptive token limit.
     search_limit = (
@@ -298,6 +308,7 @@ async def process_grounded_query(
         else settings.SEARCH_LIMIT_BASE
     )
 
+    t_ret0 = time.perf_counter()
     try:
         retrieved = await vm.hybrid_search(
             query=query,
@@ -305,11 +316,12 @@ async def process_grounded_query(
             doc_id=document_id,
         )
     except Exception as e:
-        logger.exception("[CHAT] Retrieval failed.")
+        logger.exception("[%s] Retrieval failed.", request_id)
         raise HTTPException(
             status_code=500,
             detail=f"Document retrieval failed: {str(e)}",
         )
+    t_ret = round(time.perf_counter() - t_ret0, 4)
 
     # 5. Format sources for frontend evidence inspection
     retrieved_sources = [
@@ -322,17 +334,18 @@ async def process_grounded_query(
         for item in retrieved
     ]
 
-    # 6. Generate grounded, token-optimized answer via RAG engine
+    # 6. Generate grounded, validated answer via RAG engine
     try:
         rag_result = await engine.generate_answer(
             query=query,
             contexts=retrieved,
-            explicit_lang=query_lang,
-            script=query_script,
+            explicit_lang=requested_response_language,
+            script=response_script,
             doc_id=document_id,
+            lid_detector=trans,
         )
     except Exception as e:
-        logger.exception("[CHAT] Answer generation failed.")
+        logger.exception("[%s] Answer generation failed.", request_id)
         raise HTTPException(
             status_code=502,
             detail=f"Answer generation failed: {str(e)}",
@@ -340,26 +353,77 @@ async def process_grounded_query(
 
     final_answer = rag_result["answer"]
     citations = rag_result["citations"]
+    actual_output_language = rag_result.get("actual_output_language", requested_response_language)
+    translation_status = rag_result.get("translation_status", "native_llm")
+    language_validation_status = rag_result.get("language_validation_status", "passed")
+
+    if actual_output_language != requested_response_language:
+        logger.warning(
+            "[%s] [LANG-MISMATCH] requested=%s actual=%s validation=%s",
+            request_id,
+            requested_response_language,
+            actual_output_language,
+            language_validation_status,
+        )
 
     # 7. Save the generated answer in the existing session.
     try:
         await db.save_message(session_id, "assistant", final_answer)
-    except Exception:
-        logger.exception("[CHAT] Could not save assistant message.")
+    except Exception as e:
+        logger.warning("[%s] Could not save assistant message: %s", request_id, e)
 
+    total_s = round(time.perf_counter() - t0, 4)
     logger.info(
-        "[CHAT] completed in %.2fs; retrieved=%d; language=%s",
-        time.perf_counter() - t0,
+        "[%s] [CHAT] completed in %.2fs; retrieved=%d; req=%s actual=%s val=%s",
+        request_id,
+        total_s,
         len(retrieved),
-        query_lang,
+        requested_response_language,
+        actual_output_language,
+        language_validation_status,
     )
 
     return {
+        "request_id": request_id,
         "answer": final_answer,
         "citations": citations,
         "retrieved_sources": retrieved_sources,
         "session_id": session_id,
-        "detected_language": query_lang,
+        "detected_language": requested_response_language,
+        "input_language": input_language,
+        "requested_response_language": requested_response_language,
+        "actual_output_language": actual_output_language,
+        "translation_status": translation_status,
+        "language_validation_status": language_validation_status,
+        "token_usage": rag_result.get("token_usage", {}),
+        "timings": {
+            "total_s": total_s,
+            "lid_s": t_lid,
+            "retrieval_s": t_ret,
+            **rag_result.get("timings", {}),
+        },
+    }
+
+
+@app.get("/health")
+async def health_check():
+    vm = get_vector_manager()
+    db = get_mongo()
+    qdrant_ok = False
+    qdrant_points = 0
+    try:
+        qdrant_points = vm.client.count(collection_name=vm.collection_name).count
+        qdrant_ok = True
+    except Exception:
+        pass
+    mongo_ok = await db.ping()
+    return {
+        "status": "healthy" if qdrant_ok else "degraded",
+        "dependencies": {
+            "qdrant": {"ok": qdrant_ok, "points": qdrant_points},
+            "mongodb": {"ok": mongo_ok},
+            "llm_configured": bool(settings.GROQ_API_KEY),
+        },
     }
 # ---------------- Debug ----------------
 
