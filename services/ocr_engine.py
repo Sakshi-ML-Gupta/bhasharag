@@ -142,8 +142,10 @@ class DocumentProcessor:
             # Text is fine. Only bother OCR-ing big images (screenshot labels).
             return "region" if ratio >= OCR_IMAGE_AREA_REGION else "none"
 
-        # Text is sparse → if page is mostly image, it's scanned
-        return "full" if ratio >= OCR_IMAGE_AREA_FULL else "none"
+        # Text is sparse: full-page OCR if mostly image, otherwise region OCR for embedded screenshots
+        if ratio >= OCR_IMAGE_AREA_FULL:
+            return "full"
+        return "region" if ratio >= OCR_IMAGE_AREA_REGION else "none"
 
     # ---------- region cropper ----------
     @staticmethod
@@ -171,14 +173,20 @@ class DocumentProcessor:
             with pdfplumber.open(BytesIO(file_bytes)) as pdf:
                 for i, page in enumerate(pdf.pages):
                     rows = []
+                    seen_rows = set()
                     for table in page.extract_tables() or []:
                         for row in table:
                             cleaned = [
-                                str(c).replace("\n", " ").strip() if c else ""
+                                re.sub(r"\s+", " ", str(c)).strip() if c else ""
                                 for c in row
                             ]
+                            # Drop trailing/leading completely empty columns while preserving internal structure
                             if any(cleaned):
-                                rows.append(" | ".join(cleaned))
+                                line = " | ".join(cleaned)
+                                norm_key = re.sub(r"\s+", "", line).lower()
+                                if norm_key and norm_key not in seen_rows:
+                                    seen_rows.add(norm_key)
+                                    rows.append(line)
                     if rows:
                         tables[i] = "[TABLE]\n" + "\n".join(rows) + "\n[/TABLE]"
         except Exception as e:
@@ -246,8 +254,24 @@ class DocumentProcessor:
                     per_page_ocr.setdefault(idx, []).append(md)
 
             for idx, mds in per_page_ocr.items():
-                block = "\n\n".join(mds)
                 existing = page_texts[idx]
+                existing_lines = {
+                    re.sub(r"\s+", " ", ln).strip().lower()
+                    for ln in existing.splitlines()
+                    if ln.strip()
+                }
+                dedup_blocks = []
+                for md in mds:
+                    kept_lines = [
+                        ln for ln in md.splitlines()
+                        if re.sub(r"\s+", " ", ln).strip().lower() not in existing_lines
+                    ]
+                    cleaned_md = "\n".join(kept_lines).strip()
+                    if cleaned_md:
+                        dedup_blocks.append(cleaned_md)
+                if not dedup_blocks:
+                    continue
+                block = "\n\n".join(dedup_blocks)
                 if existing:
                     page_texts[idx] = (
                         f"{existing}\n\n[IMAGE_OCR_TEXT]\n{block}\n[/IMAGE_OCR_TEXT]"

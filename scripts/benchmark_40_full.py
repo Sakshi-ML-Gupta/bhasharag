@@ -93,6 +93,8 @@ async def main():
             "t_ret_s": round(t_ret, 4),
             "t_llm_s": out.get("timings", {}).get("llm_s", 0.0),
             "t_val_s": out.get("timings", {}).get("validation_s", 0.0),
+            "citation_support": out.get("citation_support", {}),
+            "numerical_operator_verified": out.get("numerical_operator_check", {}).get("verified", True),
             "input_tokens": tok.get("input_tokens", 0),
             "output_tokens": tok.get("output_tokens", 0),
             "llm_calls": tok.get("llm_calls", 0),
@@ -113,13 +115,31 @@ async def main():
     val_ok = sum(1 for r in records if r["validation_status"] in ("passed", "corrected"))
     lid_ok = sum(1 for r in records if r["detected_input_lang"] == r["requested_lang"])
     cited_ok = sum(1 for r in records if (not r["is_abstention"] and len(r["citations"]) > 0))
+    core_7 = {"en", "hi", "mr", "bn", "ta", "te", "gu"}
+    core_recs = [r for r in records if r["requested_lang"] in core_7]
+    exp_recs = [r for r in records if r["requested_lang"] not in core_7]
+    num_verified = sum(1 for r in records if r.get("numerical_operator_verified", True))
 
     summary = {
         "total": len(records),
         "lid_accuracy": f"{lid_ok}/{len(records)} ({100*lid_ok/len(records):.1f}%)",
         "validation_pass_rate": f"{val_ok}/{len(records)} ({100*val_ok/len(records):.1f}%)",
+        "numerical_operator_verified": f"{num_verified}/{len(records)} ({100*num_verified/len(records):.1f}%)",
         "abstentions": f"{absts}/{len(records)} ({100*absts/len(records):.1f}%)",
         "non_abst_with_citations": f"{cited_ok}/{len(records)-absts}",
+        "core_7_summary": {
+            "languages": sorted(core_7),
+            "count": len(core_recs),
+            "lid_match": sum(1 for r in core_recs if r["detected_input_lang"] == r["requested_lang"]),
+            "val_pass": sum(1 for r in core_recs if r["validation_status"] in ("passed", "corrected")),
+            "abstentions": sum(1 for r in core_recs if r["is_abstention"]),
+        },
+        "exploratory_summary": {
+            "count": len(exp_recs),
+            "lid_match": sum(1 for r in exp_recs if r["detected_input_lang"] == r["requested_lang"]),
+            "val_pass": sum(1 for r in exp_recs if r["validation_status"] in ("passed", "corrected")),
+            "abstentions": sum(1 for r in exp_recs if r["is_abstention"]),
+        },
         "latency_avg_s": round(statistics.mean(latencies), 3),
         "latency_p50_s": round(percentile(latencies, 50), 3),
         "latency_p95_s": round(percentile(latencies, 95), 3),

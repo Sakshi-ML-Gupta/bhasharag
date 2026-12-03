@@ -19,7 +19,8 @@ export default function IntelliDocsDashboard() {
     const init = async () => {
       await loadSessions();
       let sid = localStorage.getItem('intellidocs_session');
-      if (!sid) {
+      if (!sid || sid === 'undefined' || sid === 'null') {
+        localStorage.removeItem('intellidocs_session');
         sid = await createNewSession();
       } else {
         setSessionId(sid);
@@ -32,6 +33,7 @@ export default function IntelliDocsDashboard() {
   const loadSessions = async () => {
     try {
       const res = await fetch(`${API}/sessions`);
+      if (!res.ok) return;
       const data = await res.json();
       setAllSessions(data.sessions || []);
     } catch (e) { console.error(e); }
@@ -41,13 +43,20 @@ export default function IntelliDocsDashboard() {
     try {
       const res = await fetch(`${API}/sessions`, { method: 'POST' });
       const data = await res.json();
-      localStorage.setItem('intellidocs_session', data.session_id);
-      setSessionId(data.session_id);
+      const newSid = (res.ok && data.session_id) ? data.session_id : crypto.randomUUID();
+      localStorage.setItem('intellidocs_session', newSid);
+      setSessionId(newSid);
       setChatHistory([]);
       setActiveSources([]);
       await loadSessions();
-      return data.session_id;
-    } catch (e) { console.error(e); }
+      return newSid;
+    } catch (e) {
+      console.error(e);
+      const fallbackSid = crypto.randomUUID();
+      localStorage.setItem('intellidocs_session', fallbackSid);
+      setSessionId(fallbackSid);
+      return fallbackSid;
+    }
   };
 
   const loadHistory = async (sid) => {
@@ -87,12 +96,16 @@ export default function IntelliDocsDashboard() {
 
   const handleAskQuestion = async (e) => {
     e.preventDefault();
-    if (!query.trim() || !sessionId) return;
+    if (!query.trim()) return;
+    let activeSid = sessionId;
+    if (!activeSid || activeSid === 'undefined' || activeSid === 'null') {
+      activeSid = await createNewSession();
+    }
 
     setLoadingAnswer(true);
     const fd = new FormData();
     fd.append('query', query);
-    fd.append('session_id', sessionId);
+    fd.append('session_id', activeSid);
     // We now hardcode 'auto' — backend handles detection
     fd.append('lang', 'auto'); 
 

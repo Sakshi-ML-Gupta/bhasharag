@@ -60,6 +60,9 @@ async def run_tests():
         ("gom", "रिपोर्टांत कोंकणी भाशेचो उल्लेख खंय आसा?"),
         ("ks", "رپورٹس منز کٲشُر زبانہ ہُنٛد ذکر کُس حصہ منز چھُ؟"),
         ("mai", "रिपोर्टमे मैथिली भाषाक उल्लेख कोन भागमे अछि?"),
+        ("sat", "ᱟᱯᱞᱳᱰ ᱟᱠᱟᱱ ᱫᱚᱞᱤᱞ ᱨᱮ ᱱᱚᱶᱟ ᱵᱟᱰᱟᱭ ᱵᱟᱹᱱᱩᱜᱼᱟ᱾"),
+        ("mni", "অপলোড তৌখিবা ꯃꯤꯇꯩ ꯃꯌꯦꯛ ꯑꯁꯤ ꯐꯪꯗꯦ꯫"),
+        ("sd", "اپ لوڊ ڪيل دستاويز ۾ هي معلومات نه ملي سگهي."),
     ]
     for exp, txt in lid_cases:
         det = trans.detect_language_detailed(txt)
@@ -77,6 +80,9 @@ async def run_tests():
 
     det_short = trans.detect_language_detailed("ok")
     check("LID Short ambiguous input flagged", det_short["language"] == "en" and det_short["ambiguous"] is True, str(det_short))
+
+    det_mixed = trans.detect_language_detailed("रिपोर्टआव बड़ो भाषानि ड्रপডাউন লিস্টনি")
+    check("LID Mixed-script input flagged", det_mixed.get("mixed_script") is True, str(det_mixed))
 
     # 3. Translation Safety, Caching, Protection & Failure Status
     print("\n=== 3. Translation Safety & Caching ===")
@@ -102,6 +108,17 @@ async def run_tests():
         r2 = trans.translate_with_status("Hello cache world", src_lang="en", tgt_lang="hi")
         check("Translation cache miss then hit", r1["cached"] is False and r2["cached"] is True and mock_batch.call_count == 1)
 
+        # Simulate TTL expiration
+        for k in list(trans._translation_cache.keys()):
+            val, _ts = trans._translation_cache[k]
+            trans._translation_cache[k] = (val, _ts - trans.CACHE_TTL_SEC - 10)
+        r3 = trans.translate_with_status("Hello cache world", src_lang="en", tgt_lang="hi")
+        check("Translation cache expires after TTL", r3["cached"] is False and mock_batch.call_count == 2)
+
+    with patch.object(trans, "_translate_batch", return_value=["ہیلو"]):
+        res_lim = trans.translate_with_status("Hello limited", src_lang="en", tgt_lang="ks")
+        check("Limited-resource language reports limited capability", res_lim.get("capability") == "limited", str(res_lim))
+
     # 4. Response Language Validation & Citation Grounding
     print("\n=== 4. Response Validation & Citation Grounding ===")
     rag = GroundedRAGEngine()
@@ -115,9 +132,65 @@ async def run_tests():
     v_brx_sub = rag._validate_response_language("यह जानकारी रिपोर्ट के पृष्ठ 3 पर दी गई है और इसमें कोई समस्या नहीं है।", target_lang="brx", target_script="Native", lid_detector=trans)
     check("Validator catches Hindi substitution for Bodo", v_brx_sub["valid"] is False, str(v_brx_sub))
 
-    # Refusal never gets citations
-    ref_out = await rag.generate_answer("Unrelated quantum physics question?", [{"page": 1, "text": "TinyDB is a database.", "score": 0.01}], explicit_lang="hi")
-    check("Low relevance abstention has empty citations", ref_out["citations"] == [], str(ref_out))
+    # Refusal never gets citations, but records inspected_sections for debuggability (R-02)
+    ref_out = await rag.generate_answer("Unrelated quantum physics question?", [{"page": 1, "section": "1.1 Intro", "text": "TinyDB is a database.", "score": 0.01}], explicit_lang="hi")
+    check("Low relevance abstention has empty citations + inspected_sections", ref_out["citations"] == [] and len(ref_out.get("inspected_sections", [])) == 1, str(ref_out))
+
+    # Output-length guard & single truncation retry (R-04 / R-05)
+    with patch.object(
+        rag,
+        "_call_llm",
+        side_effect=[
+            ("बड़ो भाषानि", {"input_tokens": 500, "output_tokens": 1000, "finish_reason": "length"}),
+            ("बड़ो भाषानि सम्पूर्न उत्तर [Page 3].", {"input_tokens": 520, "output_tokens": 120, "finish_reason": "stop"}),
+        ],
+    ):
+        trunc_out = await rag.generate_answer("Truncation retry check?", [{"page": 3, "section": "3.3 Non-Objectives", "text": "Bodo language note.", "score": 0.9}], explicit_lang="brx")
+        check("Truncation triggers single retry and clears is_truncated", trunc_out["is_truncated"] is False and trunc_out["token_usage"]["llm_calls"] == 2, str(trunc_out))
+
+    # Word & sentence repetition cleaning
+    cleaned_ws = rag._clean_repetition_loops("TinyDB TinyDB TinyDB TinyDB TinyDB is used. This is a complete sentence. This is a complete sentence. Another unique sentence here.")
+    check("Repetition cleaner collapses word and sentence repeats", cleaned_ws.count("TinyDB") == 1 and cleaned_ws.count("This is a complete sentence.") == 1, cleaned_ws)
+
+    # Hallucinated page citation outside valid_pages is stripped, and quota/timeout errors are handled cleanly
+    with patch.object(rag, "_call_llm", return_value=("The expiry rule is < 86400 [Page 12] [Page 999].", {"input_tokens": 100, "output_tokens": 20})):
+        cit_out = await rag.generate_answer("Expiry rule?", [{"page": 12, "text": "A story is active if now - created_at < 86400 seconds.", "score": 0.9}], explicit_lang="en")
+        check("Hallucinated citation [Page 999] stripped", cit_out["citations"] == [12], str(cit_out["citations"]))
+
+    with patch.object(rag, "_call_llm", side_effect=RuntimeError("Groq daily token quota exhausted.")):
+        err_out = await rag.generate_answer("Expiry rule quota failure check?", [{"page": 12, "text": "A story is active if now - created_at < 86400 seconds.", "score": 0.9}], explicit_lang="en")
+        check("LLM quota/timeout failure returns failed status", err_out["translation_status"] == "failed" and err_out["language_validation_status"] == "failed", str(err_out))
+
+    # Deterministic numerical & operator verification
+    num_ok = rag.verify_numerical_and_operator_claims(
+        "The rule is < 86400 seconds and 27 / 40 = 0.675.",
+        [{"page": 12, "text": "A story is active if now - created_at < 86400 seconds."}],
+    )
+    check("Numerical/operator verifier passes valid < 86400 and math", num_ok["verified"] is True, str(num_ok))
+
+    num_bad = rag.verify_numerical_and_operator_claims(
+        "The code uses <= 86400 and 23 / 40 = 0.675.",
+        [{"page": 12, "text": "A story is active if now - created_at < 86400 seconds."}],
+    )
+    check("Numerical/operator verifier catches <= 86400 and wrong math", num_bad["verified"] is False and "<= 86400" in num_bad["unverified_operators"] and len(num_bad["math_mismatches"]) == 1, str(num_bad))
+
+    # Citation-to-claim support verification
+    cit_sup = rag._verify_citation_support(
+        "users.username index is recommended [Page 12].",
+        [
+            {"page": 12, "text": "Table stories: created_at < 86400."},
+            {"page": 33, "text": "Recommended indexes: users.username (unique)."},
+        ],
+        {12, 33},
+    )
+    check("Citation support verifier flags unsupported Page 12 for users.username", cit_sup["unsupported_citations"] == [12], str(cit_sup))
+
+    # Table deduplication check on PDF
+    from services.ocr_engine import DocumentProcessor
+    pdf_bytes = Path("d:/sakshi/bhasharag/Social Media Project Report-1 copy.pdf").read_bytes()
+    tbls = DocumentProcessor._extract_tables(pdf_bytes)
+    p6_tbl = tbls.get(5, "")
+    check("Page 6 table extracted cleanly without duplicate rows", "Proposed system" in p6_tbl and p6_tbl.count("Proposed system") == 1, f"len={len(p6_tbl)}")
 
     # 5. FastAPI Endpoints, Input Validation, Health & Concurrent Requests
     print("\n=== 5. FastAPI Reliability & Concurrency ===")
@@ -132,14 +205,29 @@ async def run_tests():
         bad_long = await client.post("/api/v1/chat", data={"query": "a" * 4001})
         check("POST /api/v1/chat rejects oversized query (400)", bad_long.status_code == 400)
 
-        # Concurrent requests (2 parallel grounded queries)
+        from main import get_mongo, get_rag_engine
+        m_store = get_mongo()
+        with patch.object(m_store, "list_sessions", side_effect=RuntimeError("MongoDB offline")):
+            db_down = await client.get("/api/v1/sessions")
+            check("GET /api/v1/sessions returns 503 when MongoDB offline", db_down.status_code == 503, str(db_down.status_code))
+
+        # Concurrent requests (2 parallel grounded queries; deterministic mock keyed on target language)
         doc_id = "52ffba45-6450-4268-addb-bda4fb4a6a75"
-        q_a = client.post("/api/v1/chat", data={"query": "What is the exact expiry rule in Section 6.5?", "lang": "en", "document_id": doc_id})
-        q_b = client.post("/api/v1/chat", data={"query": "अहवालात ग्रामीण महाराष्ट्र मधील वापरकर्त्याचा उल्लेख कोणत्या विभागात आहे?", "lang": "auto", "document_id": doc_id})
-        res_a, res_b = await asyncio.gather(q_a, q_b)
-        ja, jb = res_a.json(), res_b.json()
-        check("Concurrent chat req A ok + telemetry", res_a.status_code == 200 and 12 in ja.get("citations", []) and "token_usage" in ja, str(ja.get("citations")))
-        check("Concurrent chat req B ok + input/output lang", res_b.status_code == 200 and jb.get("input_language") == "mr" and 1 in jb.get("citations", []), str(jb.get("input_language")))
+        eng = get_rag_engine()
+
+        async def _mock_concurrent_llm(messages, max_tokens=450):
+            sys_txt = messages[0]["content"]
+            if "Target Language: Marathi" in sys_txt:
+                return ("ग्रामीण महाराष्ट्रातील वापरकर्त्याचा उल्लेख पहिल्या विभागात आहे [Page 1].", {"input_tokens": 1300, "output_tokens": 35})
+            return ("The expiry rule is now - created_at < 86400 seconds [Page 12].", {"input_tokens": 1200, "output_tokens": 30})
+
+        with patch.object(eng, "_call_llm", side_effect=_mock_concurrent_llm):
+            q_a = client.post("/api/v1/chat", data={"query": "What is the exact expiry rule in Section 6.5?", "lang": "en", "document_id": doc_id})
+            q_b = client.post("/api/v1/chat", data={"query": "अहवालात ग्रामीण महाराष्ट्र मधील वापरकर्त्याचा उल्लेख कोणत्या विभागात आहे?", "lang": "auto", "document_id": doc_id})
+            res_a, res_b = await asyncio.gather(q_a, q_b)
+            ja, jb = res_a.json(), res_b.json()
+            check("Concurrent chat req A ok + telemetry", res_a.status_code == 200 and 12 in ja.get("citations", []) and "token_usage" in ja, str(ja.get("citations")))
+            check("Concurrent chat req B ok + input/output lang", res_b.status_code == 200 and jb.get("input_language") == "mr" and 1 in jb.get("citations", []), str(jb.get("input_language")))
 
     print(f"\nSUMMARY: passed={passed}, failed={failed}, total={passed + failed}")
     if failed > 0:

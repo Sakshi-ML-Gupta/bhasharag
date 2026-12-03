@@ -300,53 +300,68 @@ class IndicTranslator:
         counts = script_info["counts"]
         total_alpha = max(1, script_info["total_alpha"])
         models = getattr(self, "lid_models", {}) or {}
+        indic_scripts_present = [s for s, c in counts.items() if s != "Latn" and c >= 3]
+        is_mixed_script = len(indic_scripts_present) >= 2
 
         # 1. Deterministic script-unique detection (if >= 2 chars or >= 15% of alpha)
         for sname, iso in UNIQUE_SCRIPT_TO_ISO.items():
             if counts.get(sname, 0) >= 2 and (counts[sname] / total_alpha >= 0.15 or counts[sname] >= 4):
-                return {"language": iso, "script": "Native", "confidence": 1.0, "ambiguous": False, "method": f"unicode_{sname}"}
+                return {"language": iso, "script": "Native", "confidence": 1.0, "ambiguous": False, "mixed_script": is_mixed_script, "method": f"unicode_{sname}"}
 
         # 2-4. Shared Indic scripts (pick the dominant shared script so minor mixed-script loanwords don't hijack)
         shared_candidates = [(s, counts.get(s, 0)) for s in ("Deva", "Beng", "Arab")]
         dom_shared, dom_count = max(shared_candidates, key=lambda x: x[1])
 
+        def _filter_to_script(text_in: str, target_script: str) -> str:
+            if not is_mixed_script:
+                return text_in
+            from services.language_config import SCRIPT_RANGES
+            lo, hi = SCRIPT_RANGES[target_script]
+            kept = [w for w in text_in.split() if any(lo <= ord(ch) <= hi for ch in w)]
+            return " ".join(kept) if kept else text_in
+
         if dom_shared == "Beng" and dom_count >= 2 and (dom_count / total_alpha >= 0.15 or dom_count >= 4):
-            if any(ch in cleaned for ch in ("ৰ", "ৱ")):
-                return {"language": "as", "script": "Native", "confidence": 0.98, "ambiguous": False, "method": "unicode_as_char"}
+            lid_input = _filter_to_script(cleaned, "Beng")
+            if any(ch in lid_input for ch in ("ৰ", "ৱ")):
+                return {"language": "as", "script": "Native", "confidence": 0.98, "ambiguous": False, "mixed_script": is_mixed_script, "method": "unicode_as_char"}
             native_model = models.get("native")
             if native_model is not None:
                 try:
-                    labels, scores = native_model.predict(cleaned, k=2)
+                    labels, scores = native_model.predict(lid_input, k=2)
                     top_iso = self._label_to_iso(labels[0])
                     conf = float(scores[0])
+                    margin = conf - float(scores[1]) if len(scores) > 1 else conf
                     if top_iso in ("as", "bn", "mni") and conf >= 0.45:
-                        return {"language": top_iso, "script": "Native", "confidence": round(conf, 4), "ambiguous": False, "method": "indiclid_ftn"}
+                        return {"language": top_iso, "script": "Native", "confidence": round(conf, 4), "ambiguous": conf < 0.60 and margin < 0.15, "mixed_script": is_mixed_script, "method": "indiclid_ftn"}
                 except Exception:
                     logger.exception("[LID] Native Bengali-Assamese prediction failed.")
-            return {"language": "bn", "script": "Native", "confidence": 0.5, "ambiguous": True, "method": "script_beng_fallback"}
+            return {"language": "bn", "script": "Native", "confidence": 0.5, "ambiguous": True, "mixed_script": is_mixed_script, "method": "script_beng_fallback"}
 
         if dom_shared == "Arab" and dom_count >= 2 and (dom_count / total_alpha >= 0.15 or dom_count >= 4):
-            if any(ch in cleaned for ch in ("ٛ", "ٲ", "ؠ", "ۄ", "ۆ", "ێ", "ࢷ")):
-                return {"language": "ks", "script": "Native", "confidence": 0.95, "ambiguous": False, "method": "unicode_ks_char"}
-            if any(ch in cleaned for ch in ("ٻ", "ڀ", "ٿ", "ٽ", "ڄ", "ڇ", "ڊ", "ڍ", "ڌ", "ڏ", "ڙ", "ڦ", "ڪ", "ڳ", "ڱ", "ڻ")):
-                return {"language": "sd", "script": "Native", "confidence": 0.95, "ambiguous": False, "method": "unicode_sd_char"}
+            lid_input = _filter_to_script(cleaned, "Arab")
+            if any(ch in lid_input for ch in ("ٛ", "ٲ", "ؠ", "ۄ", "ۆ", "ێ", "ࢷ")):
+                return {"language": "ks", "script": "Native", "confidence": 0.95, "ambiguous": False, "mixed_script": is_mixed_script, "method": "unicode_ks_char"}
+            if any(ch in lid_input for ch in ("ٻ", "ڀ", "ٿ", "ٽ", "ڄ", "ڇ", "ڊ", "ڍ", "ڌ", "ڏ", "ڙ", "ڦ", "ڪ", "ڳ", "ڱ", "ڻ")):
+                return {"language": "sd", "script": "Native", "confidence": 0.95, "ambiguous": False, "mixed_script": is_mixed_script, "method": "unicode_sd_char"}
             native_model = models.get("native")
             if native_model is not None:
                 try:
-                    labels, scores = native_model.predict(cleaned, k=2)
+                    labels, scores = native_model.predict(lid_input, k=2)
                     top_iso = self._label_to_iso(labels[0])
                     conf = float(scores[0])
+                    margin = conf - float(scores[1]) if len(scores) > 1 else conf
                     if top_iso in ("ur", "ks", "sd") and conf >= 0.45:
-                        return {"language": top_iso, "script": "Native", "confidence": round(conf, 4), "ambiguous": False, "method": "indiclid_ftn"}
+                        return {"language": top_iso, "script": "Native", "confidence": round(conf, 4), "ambiguous": conf < 0.60 and margin < 0.15, "mixed_script": is_mixed_script, "method": "indiclid_ftn"}
                 except Exception:
                     logger.exception("[LID] Native Perso-Arabic prediction failed.")
-            return {"language": "ur", "script": "Native", "confidence": 0.5, "ambiguous": True, "method": "script_arab_fallback"}
+            return {"language": "ur", "script": "Native", "confidence": 0.5, "ambiguous": True, "mixed_script": is_mixed_script, "method": "script_arab_fallback"}
 
         if dom_shared == "Deva" and dom_count >= 2 and (dom_count / total_alpha >= 0.15 or dom_count >= 4):
+            lid_input = _filter_to_script(cleaned, "Deva")
             native_model = models.get("native")
             if native_model is not None:
                 try:
-                    labels, scores = native_model.predict(cleaned, k=2)
+                    labels, scores = native_model.predict(lid_input, k=2)
                     top_iso = self._label_to_iso(labels[0])
                     conf = float(scores[0])
                     margin = conf - float(scores[1]) if len(scores) > 1 else conf
@@ -357,11 +372,12 @@ class IndicTranslator:
                             "script": "Native",
                             "confidence": round(conf, 4),
                             "ambiguous": conf < 0.60 and margin < 0.15,
+                            "mixed_script": is_mixed_script,
                             "method": "indiclid_ftn",
                         }
                 except Exception:
                     logger.exception("[LID] Native Devanagari prediction failed.")
-            return {"language": "hi", "script": "Native", "confidence": 0.4, "ambiguous": True, "method": "script_deva_fallback"}
+            return {"language": "hi", "script": "Native", "confidence": 0.4, "ambiguous": True, "mixed_script": is_mixed_script, "method": "script_deva_fallback"}
 
         # 5. Latin script (English or Romanized Indic / Code-mixed)
         words = re.findall(r"[a-zA-Z]+", cleaned.lower())
@@ -703,11 +719,14 @@ class IndicTranslator:
         cache_key = self._make_cache_key(src_flores, tgt_flores, text)
         cached_val = self._cache_get(cache_key)
         if cached_val is not None:
+            dest_iso = resolve_language_alias(destination) or destination
+            cap = LANGUAGE_REGISTRY.get(dest_iso, {}).get("translation_support", "unknown")
             return {
                 "translated_text": cached_val,
                 "status": "ok",
                 "src_lang": src_lang,
                 "tgt_lang": destination,
+                "capability": cap,
                 "cached": True,
                 "error": None,
             }
@@ -750,11 +769,14 @@ class IndicTranslator:
                 }
 
             self._cache_put(cache_key, result)
+            dest_iso = resolve_language_alias(destination) or destination
+            cap = LANGUAGE_REGISTRY.get(dest_iso, {}).get("translation_support", "unknown")
             return {
                 "translated_text": result,
                 "status": "ok",
                 "src_lang": src_lang,
                 "tgt_lang": destination,
+                "capability": cap,
                 "cached": False,
                 "error": None,
             }

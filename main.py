@@ -149,13 +149,24 @@ async def upload_document(file: UploadFile = File(...)):
         await vector_manager.index_document(doc_id, parsed)
         logger.info(f"[/upload] indexed doc {doc_id} total {time.perf_counter()-t0:.2f}s")
 
-        await mongo.save_upload(
-            document_id=doc_id,
-            filename=file.filename,
-            pages_processed=len(parsed),
-            size_bytes=len(file_bytes),
-        )
-        return {"status": "success", "document_id": doc_id, "pages_processed": len(parsed)}
+        db_persisted = True
+        try:
+            await mongo.save_upload(
+                document_id=doc_id,
+                filename=file.filename,
+                pages_processed=len(parsed),
+                size_bytes=len(file_bytes),
+            )
+        except Exception as db_err:
+            db_persisted = False
+            logger.warning(f"[/upload] MongoDB unavailable; upload indexed in Qdrant without DB record: {db_err}")
+
+        return {
+            "status": "success",
+            "document_id": doc_id,
+            "pages_processed": len(parsed),
+            "db_persisted": db_persisted,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -165,7 +176,11 @@ async def upload_document(file: UploadFile = File(...)):
 
 @app.get("/api/v1/uploads")
 async def list_uploads():
-    return {"uploads": await mongo.list_uploads()}
+    try:
+        return {"uploads": await mongo.list_uploads()}
+    except Exception as e:
+        logger.warning(f"[/uploads] MongoDB unavailable: {e}")
+        raise HTTPException(status_code=503, detail="Database unavailable (degraded mode).")
 
 
 @app.delete("/api/v1/documents/{document_id}")
@@ -204,18 +219,30 @@ async def delete_document(document_id: str):
 @app.post("/api/v1/sessions")
 async def create_session():
     sid = str(uuid.uuid4())
-    await mongo.create_session(sid)
+    try:
+        await mongo.create_session(sid)
+    except Exception as e:
+        logger.warning(f"[/sessions] MongoDB unavailable: {e}")
+        raise HTTPException(status_code=503, detail="Database unavailable (degraded mode).")
     return {"session_id": sid}
 
 
 @app.get("/api/v1/sessions")
 async def list_sessions():
-    return {"sessions": await mongo.list_sessions()}
+    try:
+        return {"sessions": await mongo.list_sessions()}
+    except Exception as e:
+        logger.warning(f"[/sessions] MongoDB unavailable: {e}")
+        raise HTTPException(status_code=503, detail="Database unavailable (degraded mode).")
 
 
 @app.get("/api/v1/sessions/{session_id}/messages")
 async def get_session_messages(session_id: str):
-    return {"messages": await mongo.get_history(session_id)}
+    try:
+        return {"messages": await mongo.get_history(session_id)}
+    except Exception as e:
+        logger.warning(f"[/sessions/{session_id}/messages] MongoDB unavailable: {e}")
+        raise HTTPException(status_code=503, detail="Database unavailable (degraded mode).")
 
 
 @app.delete("/api/v1/sessions/{session_id}/messages")
@@ -395,6 +422,8 @@ async def process_grounded_query(
         "actual_output_language": actual_output_language,
         "translation_status": translation_status,
         "language_validation_status": language_validation_status,
+        "is_truncated": rag_result.get("is_truncated", False),
+        "inspected_sections": rag_result.get("inspected_sections", []),
         "token_usage": rag_result.get("token_usage", {}),
         "timings": {
             "total_s": total_s,

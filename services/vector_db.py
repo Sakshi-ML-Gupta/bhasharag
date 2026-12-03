@@ -76,6 +76,16 @@ INDIC_TECHNICAL_EXPANSIONS = {
     "महाराष्ट्र": ["maharashtra"], "মহারাष्ट्र": ["maharashtra"],
     "तमिलनाडु": ["tamil nadu"], "தமிழ்நாடு": ["tamil nadu"],
     "पश्चिम बंगाल": ["west bengal"], "পশ্চিমবঙ্গ": ["west bengal"],
+    # General academic & system report vocabulary (cross-lingual BM25 recall)
+    "पद्धति": ["methodology"], "प्रणाली": ["methodology", "system"], "पद्धती": ["methodology"],
+    "मूल्यांकन": ["evaluation"], "मूल्यमापन": ["evaluation"], "মূল্যায়ন": ["evaluation"],
+    "सटीकता": ["accuracy"], "अचूकता": ["accuracy"], "নির্ভুলता": ["accuracy"],
+    "निष्कर्ष": ["conclusion"], "উপসংহার": ["conclusion"],
+    "परिचय": ["introduction"], "प्रस्तावना": ["introduction"], "পরিচিতি": ["introduction"],
+    "वास्तुकला": ["architecture"], "रचना": ["architecture"], "স্থাপত্য": ["architecture"],
+    "सर्वेक्षण": ["survey"], "জরিপ": ["survey"],
+    "भ्रम": ["hallucination"], "उद्धरण": ["citation", "citations"],
+    "प्रतिक्रिया": ["response"], "विलंबता": ["latency"],
 }
 
 
@@ -110,19 +120,21 @@ class VectorStoreManager:
     QUERY_PREFIX = os.getenv("EMBED_QUERY_PREFIX", "query: ")
     DOC_PREFIX = os.getenv("EMBED_DOC_PREFIX", "passage: ")
 
-    # Strict heading: number at line start, title is the whole rest of the line.
-    # No plain integers (page numbers / list items). No matching inside sentences.
+    # Strict heading: subsections (6.8, 10.4) or guarded top-level headings (17. Future Scope)
+    # Top-level numbered headings require a dot, short title (<=6 words, <=60 chars), no em-dash, and no trailing punctuation
+    # so numbered list items inside sections are not promoted to headings.
     HEADING_RE = re.compile(
-        r"^(?P<num>"
-        r"\d+\.\d+(?:\.\d+){0,2}"          # 6.8, 10.10, 1.2.3
-        r"|T\d+"                            # T4
-        r"|[A-Z]\.\d+"                      # A.1
-        r"|Chapter\s+[0-9IVXLC]+"           # Chapter 3
-        r"|Part\s+[0-9IVXLC]+"              # Part II
-        r"|Appendix\s+[A-Z0-9]"             # Appendix A
+        r"^[ \t]*(?P<num>"
+        r"\d{1,2}\.\d{1,2}(?:\.\d{1,2}){0,2}"  # 6.8, 10.4, 1.2.3
+        r"|\d{1,2}\."                            # 17. (top-level section with period)
+        r"|T\d+"                                 # T4
+        r"|[A-Z]\.\d+"                           # A.1
+        r"|Chapter\s+[0-9IVXLC]+"                # Chapter 3
+        r"|Part\s+[0-9IVXLC]+"                   # Part II
+        r"|Appendix\s+[A-Z0-9]"                  # Appendix A
         r")\.?"
         r"[ \t]+"
-        r"(?P<title>[A-Z][^\n]{2,80})"
+        r"(?P<title>[A-Z][^\n—–]{1,58}?(?<![.,:;!?\s]))"
         r"[ \t]*$",
         re.MULTILINE,
     )
@@ -509,6 +521,58 @@ class VectorStoreManager:
     def _payload_matches_doc(self, payload: Dict[str, Any], doc_id: Optional[str]) -> bool:
         """Return True if the payload belongs to the requested doc (or no doc filter)."""
         return (not doc_id) or (payload.get("doc_id") == doc_id)
+
+    # ---------- dense-only baseline (for controlled Config A experiments) ----------
+    async def dense_search(
+        self, query: str, limit: int = 4, doc_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Pure dense cosine retrieval without BM25 or section-anchor boosting."""
+        limit = min(limit, settings.SEARCH_LIMIT_MAX)
+        try:
+            if self.client.count(collection_name=self.collection_name).count == 0:
+                return []
+        except Exception:
+            pass
+
+        norm_query = normalize_indic_digits(query)
+        q_vec = await self._embed_query(norm_query)
+        qfilter = models.Filter(
+            must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))]
+        ) if doc_id else None
+
+        dense_limit = max(limit * settings.DENSE_POOL_FACTOR, settings.DENSE_POOL_MIN)
+        pts = self.client.query_points(
+            collection_name=self.collection_name,
+            query=q_vec,
+            limit=dense_limit,
+            query_filter=qfilter,
+        ).points
+
+        seen_keys: set[str] = set()
+        seen_pages: Dict[Any, int] = {}
+        results: List[Dict[str, Any]] = []
+        for h in pts:
+            payload = h.payload
+            if not self._payload_matches_doc(payload, doc_id):
+                continue
+            text = payload.get("text_content", "")
+            key = re.sub(r"\s+", " ", text).strip().lower()
+            if key in seen_keys:
+                continue
+            pg = payload.get("page_number")
+            if pg is not None and seen_pages.get(pg, 0) >= settings.SEARCH_LIMIT_PER_SECTION:
+                continue
+            seen_keys.add(key)
+            seen_pages[pg] = seen_pages.get(pg, 0) + 1
+            results.append({
+                "text": text,
+                "page": pg,
+                "score": max(0.0, float(getattr(h, "score", 0.0) or 0.0)),
+                "section": payload.get("section", ""),
+            })
+            if len(results) >= limit:
+                break
+        return results
 
     # ---------- hybrid search ----------
     async def hybrid_search(
