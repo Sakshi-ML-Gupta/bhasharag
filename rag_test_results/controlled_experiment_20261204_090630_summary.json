@@ -1,0 +1,30 @@
+{
+  "timestamp": "20261204_090630",
+  "dataset_size": 40,
+  "core_only": false,
+  "retrieval_only": true,
+  "configs": {
+    "dense_only": {
+      "runs": 40,
+      "non_empty_retrieval": "40/40",
+      "retrieval_p50_s": 0.186,
+      "retrieval_p95_s": 0.2455,
+      "avg_top_score": 0.8446
+    },
+    "hybrid": {
+      "runs": 40,
+      "non_empty_retrieval": "40/40",
+      "retrieval_p50_s": 0.0584,
+      "retrieval_p95_s": 0.1193,
+      "avg_top_score": 2.3293
+    },
+    "english_pivot": {
+      "runs": 40,
+      "non_empty_retrieval": "40/40",
+      "retrieval_p50_s": 0.2576,
+      "retrieval_p95_s": 0.3597,
+      "avg_top_score": 1.9574
+    }
+  },
+  "statistical_comparisons": {}
+}
